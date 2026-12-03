@@ -47,6 +47,13 @@ its tag.
   commands with fds 3 to 9 closed, and the waiting setup command ends by itself after 120s or once the test
   directory is gone. This is the likely cause of the macOS CI jobs that printed every result and then hung until
   their timeout ("Terminate orphan process: sleep", "bash"); not yet verified on macOS.
+- The window-name tmux test (bats and zsh) no longer fails on macOS runners whose hostname happens to contain
+  `A1`, `C2` or `P3`. tmux starts each window's `sh` as a login shell, so macOS `/etc/profile` sources
+  `/etc/bashrc`, whose `PS1` (`\h:\W \u\$ `) shows the runner's random hostname
+  (`sjc20-cw711-...-BA1F55C42D57`); the test looked for the bare tags. It now looks for the line typed into a
+  pane (`echo A1""MARK`) or its output (`A1MARK`), so a command in the wrong window still fails it, and on failure
+  it prints every window's id, name and pane text, `tmux -V`, `uname -a` and `/bin/sh`. `w.sh` and `w.zsh` were
+  not at fault: the failing run's diagnostics showed each command in its own window.
 - CI timeouts raised to fit the measured run times: `test` 30 min (step 25), `shells` and `shells-macos` 50 min
   (`make shells` step 40, zsh suite step 10), `tmux` 30 min (step 15).
 - `w.sh`: `worktree` no longer leaves a `w-cd.*` file in `$TMPDIR` when it is killed mid-run. The file that

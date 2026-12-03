@@ -911,7 +911,8 @@ FAKE
 
 # The pane text of the window named $2 in session $1, once it shows $3 (polled
 # for up to 10s: the window's shell runs the typed command when it starts);
-# with no $3, as it is now.
+# with no $3, as it is now. -J joins the lines tmux wrapped at the pane's width
+# (80 columns when detached), so a long prompt cannot split a command in two.
 _window_text() {
   local id='' n=0 text=''
   # one window per line: its id, a space, its name (tmux escapes a tab in -F)
@@ -919,7 +920,7 @@ _window_text() {
     awk -v n="$2" '{ id = $1; sub(/^[^ ]* /, ""); if ($0 == n) print id }')
   [ -n "$id" ] || return 1
   while [ "$n" -lt 50 ]; do
-    text=$("$REAL_TMUX" capture-pane -p -t "$id" 3>&-)
+    text=$("$REAL_TMUX" capture-pane -p -J -t "$id" 3>&-)
     case "$text" in *"${3:-}"*) break ;; esac
     sleep 0.2; n=$((n + 1))
   done
@@ -951,34 +952,52 @@ TOML
   worktree add winnames >/dev/null 2>&1
   _attach_logging_tmux
   PATH="$TEST_DIR/bin:$PATH"
-  # the windows' shells: plain sh with no profile, so only the typed commands run
+  # the windows' shells: sh with no ~/.profile or $ENV, so only the typed
+  # commands run (tmux starts them as login shells, so a system profile still
+  # may, e.g. macOS /etc/bashrc's PS1: see _shows_cmd)
   mkdir -p "$TEST_DIR/home"
   export SHELL=/bin/sh HOME="$TEST_DIR/home" ENV=
   export WORKTREE_ALLOW_REPO_COMMANDS=1
   cd "$WTS/winnames"
   run worktree dev
   [ "$status" -eq 0 ]
-  local s=repo-winnames t
+  local s=repo-winnames
   [ "$(cat "$TEST_DIR/attach.log")" = "$s" ]
   [ "$("$REAL_TMUX" list-windows -t "=$s" -F '#W' 3>&- | tr '\n' ' ')" = "shell a.b c:d plain " ]
   # the shell window is selected
   [ "$("$REAL_TMUX" list-windows -t "=$s" -F '#{window_active}#W' 3>&- | grep '^1')" = "1shell" ]
 
-  t=$(_window_text "$s" a.b A1MARK)
-  [[ "$t" == *A1MARK* ]]
-  [[ "$t" != *C2* && "$t" != *P3* ]]
-  t=$(_window_text "$s" c:d C2MARK)
-  [[ "$t" == *C2MARK* ]]
-  [[ "$t" != *A1* && "$t" != *P3* ]]
-  t=$(_window_text "$s" plain P3MARK)
-  [[ "$t" == *P3MARK* ]]
-  [[ "$t" != *A1* && "$t" != *C2* ]]
+  _window_shows_only "$s" a.b A1
+  _window_shows_only "$s" c:d C2
+  _window_shows_only "$s" plain P3
   # checked last, after the other windows' commands have run
-  t=$(_window_text "$s" shell)
-  if [[ "$t" == *A1* || "$t" == *C2* || "$t" == *P3* ]]; then
-    _tmux_names_diag "$s"
-    return 1
-  fi
+  _window_shows_only "$s" shell ''
+}
+
+# Whether pane text $1 shows the command of the window tagged $2 (A1, C2 or
+# P3): the line typed into the pane (echo A1""MARK) or what it printed
+# (A1MARK). Never the bare tag: tmux starts each window's sh as a login shell,
+# so on macOS /etc/profile sources /etc/bashrc, whose PS1 ('\h:\W \u\$ ') shows
+# the runner's random hostname (sjc20-...-BA1F55C42D57 has an A1 in it).
+_shows_cmd() {
+  case "$1" in *"$2MARK"* | *"$2\"\"MARK"*) return 0 ;; esac
+  return 1
+}
+
+# The window named $2 in session $1 shows the command tagged $3 (once it has
+# run) and no other window's; with $3 empty, no command at all.
+_window_shows_only() {
+  local t tag bad=''
+  t=$(_window_text "$1" "$2" "${3:+${3}MARK}")
+  if [ -n "$3" ] && ! _shows_cmd "$t" "$3"; then bad="$bad missing:$3"; fi
+  for tag in A1 C2 P3; do
+    [ "$tag" = "$3" ] && continue
+    if _shows_cmd "$t" "$tag"; then bad="$bad stray:$tag"; fi
+  done
+  [ -z "$bad" ] && return 0
+  echo "window $2:$bad" >&2
+  _tmux_names_diag "$1"
+  return 1
 }
 
 # Failure diagnostics for the test above: every window's id, index, name and

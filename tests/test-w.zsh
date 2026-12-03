@@ -1918,7 +1918,8 @@ TOML
 
 # The pane text of the window named $2 in session $1, once it shows $3 (polled
 # for up to 10s: the window's shell runs the typed command when it starts);
-# with no $3, as it is now.
+# with no $3, as it is now. -J joins the lines tmux wrapped at the pane's width
+# (80 columns when detached), so a long prompt cannot split a command in two.
 _zt_window_text() {
   local id n=0 text
   # one window per line: its id, a space, its name (tmux escapes a tab in -F)
@@ -1926,11 +1927,29 @@ _zt_window_text() {
     awk -v n="$2" '{ id = $1; sub(/^[^ ]* /, ""); if ($0 == n) print id }')
   [[ -n "$id" ]] || return 1
   while (( n < 50 )); do
-    text=$("$REAL_TMUX" capture-pane -p -t "$id" 2>/dev/null)
+    text=$("$REAL_TMUX" capture-pane -p -J -t "$id" 2>/dev/null)
     [[ "$text" == *"${3:-}"* ]] && break
     sleep 0.2; (( n++ ))
   done
   print -r -- "$text"
+}
+
+# Whether pane text $1 shows the command of the window tagged $2 (A1, C2 or
+# P3) and no other window's; with $2 empty, no command at all. A command shows
+# as the line typed into the pane (echo A1""MARK) or what it printed (A1MARK),
+# never as the bare tag: tmux starts each window's sh as a login shell, so on
+# macOS /etc/profile sources /etc/bashrc, whose PS1 ('\h:\W \u\$ ') shows the
+# runner's random hostname (sjc20-...-BA1F55C42D57 has an A1 in it).
+_zt_shows_only() {
+  local tag
+  for tag in A1 C2 P3; do
+    if [[ "$tag" == "$2" ]]; then
+      [[ "$1" == *${tag}MARK* || "$1" == *${tag}'""MARK'* ]] || return 1
+    else
+      [[ "$1" == *${tag}MARK* || "$1" == *${tag}'""MARK'* ]] && return 1
+    fi
+  done
+  return 0
 }
 
 # A window name with '.' (a pane separator) or ':' (a session separator) broke
@@ -1968,7 +1987,9 @@ TOML
     cd "$repo"
     w add winnames >/dev/null 2>&1
     cd "$wts/winnames"
-    # the windows' shells: plain sh with no profile, so only the typed commands run
+    # the windows' shells: sh with no ~/.profile or $ENV, so only the typed
+    # commands run (tmux starts them as login shells, so a system profile still
+    # may, e.g. macOS /etc/bashrc's PS1: see _zt_shows_only)
     export SHELL=/bin/sh HOME="$TEST_ROOT/wn-home" ENV=
     local output rc t
     output=$(WORKTREE_ALLOW_REPO_COMMANDS=1 PATH="$bin:$PATH" w dev 2>&1); rc=$?
@@ -1979,17 +2000,13 @@ TOML
     assert_eq "the shell window is selected" "1shell" \
       "$("$REAL_TMUX" list-windows -t "=$s" -F '#{window_active}#W' 2>/dev/null | grep '^1')"
     t=$(_zt_window_text "$s" a.b A1MARK)
-    [[ "$t" == *A1MARK* && "$t" != *C2* && "$t" != *P3* ]] && pass "a.b gets its own command" \
-      || fail "a.b pane: $t"
+    _zt_shows_only "$t" A1 && pass "a.b gets its own command" || fail "a.b pane: $t"
     t=$(_zt_window_text "$s" c:d C2MARK)
-    [[ "$t" == *C2MARK* && "$t" != *A1* && "$t" != *P3* ]] && pass "c:d gets its own command" \
-      || fail "c:d pane: $t"
+    _zt_shows_only "$t" C2 && pass "c:d gets its own command" || fail "c:d pane: $t"
     t=$(_zt_window_text "$s" plain P3MARK)
-    [[ "$t" == *P3MARK* && "$t" != *A1* && "$t" != *C2* ]] && pass "plain gets its own command" \
-      || fail "plain pane: $t"
+    _zt_shows_only "$t" P3 && pass "plain gets its own command" || fail "plain pane: $t"
     t=$(_zt_window_text "$s" shell)
-    [[ "$t" != *A1* && "$t" != *C2* && "$t" != *P3* ]] && pass "the shell window gets no command" \
-      || fail "shell pane: $t"
+    _zt_shows_only "$t" '' && pass "the shell window gets no command" || fail "shell pane: $t"
   )
   "$REAL_TMUX" kill-session -t "=$s" >/dev/null 2>&1
 }
