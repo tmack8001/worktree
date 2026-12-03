@@ -975,7 +975,29 @@ TOML
   [[ "$t" != *A1* && "$t" != *C2* ]]
   # checked last, after the other windows' commands have run
   t=$(_window_text "$s" shell)
-  [[ "$t" != *A1* && "$t" != *C2* && "$t" != *P3* ]]
+  if [[ "$t" == *A1* || "$t" == *C2* || "$t" == *P3* ]]; then
+    _tmux_names_diag "$s"
+    return 1
+  fi
+}
+
+# Failure diagnostics for the test above: every window's id, index, name and
+# pane text, the tmux version, the system and the shell the windows run.
+_tmux_names_diag() {
+  local w
+  {
+    echo "== tmux -V: $("$REAL_TMUX" -V 3>&-)"
+    echo "== uname: $(uname -a)"
+    echo "== /bin/sh: $(ls -l /bin/sh)"
+    echo "== list-windows:"
+    "$REAL_TMUX" list-windows -t "=$1" -F '#{window_id} #{window_index} #{window_active} #W #{pane_id} #{pane_current_command} #{pane_start_command}' 3>&-
+    for w in $("$REAL_TMUX" list-windows -t "=$1" -F '#{window_id}' 3>&-); do
+      echo "== capture-pane -p -t $w:"
+      "$REAL_TMUX" capture-pane -p -t "$w" 3>&- | sed 's/^/| /'
+      echo "== capture-pane -p -S - -t $w (with history):"
+      "$REAL_TMUX" capture-pane -p -S - -t "$w" 3>&- | sed 's/^/| /'
+    done
+  } >&2
 }
 
 # A profile's `session` override names the session w dev makes; w rm must
