@@ -3,7 +3,7 @@ name: ci
 # Lint and test on every pull request and every push to main; release.yml calls it as its gate.
 on:
   push:
-    branches: [main, ci/macos-tmux-in-test-jobs] # TEMPORARY: verification run without a PR; reverted next commit
+    branches: [main]
   pull_request:
   workflow_call:
 
