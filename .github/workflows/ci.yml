@@ -39,24 +39,29 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      # tmux is installed on every leg below: a missing tmux fails the real-tmux tests instead of skipping them.
+      WORKTREE_TEST_REQUIRE_TMUX: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install bats and zsh (ubuntu)
+      - name: Install bats, zsh and tmux (ubuntu)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q bats zsh
-      - name: Install bats and GNU tar (macOS; zsh ships with macOS)
+          sudo apt-get install -y -q bats zsh tmux
+      - name: Install bats, GNU tar and tmux (macOS; zsh ships with macOS)
         if: runner.os == 'macOS'
         run: |
           command -v bats >/dev/null 2>&1 || brew install bats-core
           command -v gtar >/dev/null 2>&1 || brew install gnu-tar
+          command -v tmux >/dev/null 2>&1 || brew install tmux
       - name: Tool versions
         run: |
           bats --version
           zsh --version
+          tmux -V
           git --version
       - name: make test
         timeout-minutes: 25
@@ -76,19 +81,20 @@ jobs:
     timeout-minutes: 50
     env:
       CI: "true"
+      WORKTREE_TEST_REQUIRE_TMUX: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install bats, dash, busybox and zsh
+      - name: Install bats, dash, busybox, zsh and tmux
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q bats dash busybox zsh
+          sudo apt-get install -y -q bats dash busybox zsh tmux
       - name: Shell and tool versions
         run: |
           bats --version
           bash --version | head -n 1
-          dpkg-query -W dash busybox zsh
+          dpkg-query -W dash busybox zsh tmux
           git --version
       - name: make shells
         timeout-minutes: 40
@@ -110,15 +116,17 @@ jobs:
     timeout-minutes: 50
     env:
       CI: "true"
+      WORKTREE_TEST_REQUIRE_TMUX: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install bats, dash and GNU tar (build-release.sh)
+      - name: Install bats, dash, GNU tar (build-release.sh) and tmux
         run: |
           command -v bats >/dev/null 2>&1 || brew install bats-core
           command -v dash >/dev/null 2>&1 || brew install dash
           command -v gtar >/dev/null 2>&1 || brew install gnu-tar
+          command -v tmux >/dev/null 2>&1 || brew install tmux
       - name: Shell and tool versions
         run: |
           sw_vers
@@ -126,6 +134,7 @@ jobs:
           /bin/bash --version | head -n 1
           /bin/sh -c 'echo "/bin/sh: ${BASH_VERSION:-not bash}"'
           /bin/zsh --version
+          tmux -V
           git --version
       - name: make shells
         timeout-minutes: 40

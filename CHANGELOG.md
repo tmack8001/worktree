@@ -15,6 +15,11 @@ its tag.
 
 ### Added
 
+- CI installs tmux in the `test` (ubuntu, macOS), `shells` and `shells-macos` jobs and sets
+  `WORKTREE_TEST_REQUIRE_TMUX=1` there, so the real-tmux tests in the bats suite and in `tests/test-w.zsh` run
+  on macOS too and a missing tmux fails the job instead of printing "skipped: tmux not installed". The zsh suite
+  now honours `WORKTREE_TEST_REQUIRE_TMUX=1` as the bats suite already did; without it a missing tmux still skips
+  (local behaviour unchanged).
 - README "Supported environments": POSIX sh and bash 3.2+ (the macOS system bash) for `w.sh`, zsh 5.x for
   `w.zsh`, macOS 15+, Ubuntu 24.04 LTS and newer, tmux 2.1+, git 2.31+ (not verified at that floor), each with
   what tests it and where; native Windows, Intel macOS and other distributions are not covered.
