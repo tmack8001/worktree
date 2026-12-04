@@ -1,0 +1,34 @@
+# Removes the `reviewable` label whenever new commits are pushed to a pull request, so the label always means a
+# maintainer approved the commits that are there now.
+# pull_request_target gives this job a write token even for fork pull requests. That is safe here because the job never
+# checks out or runs pull request code: its only inputs are the repository name and the pull request number, passed
+# through the environment, not interpolated into the script.
+name: unlabel-reviewable
+
+on:
+  pull_request_target:
+    types: [synchronize]
+
+permissions: {}
+
+jobs:
+  unlabel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Remove the reviewable label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -eu
+          has=$(gh api "repos/$REPO/issues/$PR" --jq '[.labels[].name] | index("reviewable") != null')
+          if [ "$has" = "true" ]; then
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/reviewable"
+            echo "removed the reviewable label: new commits were pushed"
+          else
+            echo "no reviewable label to remove"
+          fi
