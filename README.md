@@ -6,7 +6,7 @@ The command is `worktree`, with `w` and `wt` set up as aliases by default — us
 
 Two variants are available:
 - `w.zsh` — full-featured, requires zsh
-- `w.sh` — POSIX sh compatible, works with bash, dash, and others
+- `w.sh` — POSIX sh compatible: bash, dash, busybox ash and other POSIX shells (see [Supported environments](#supported-environments))
 
 > [!WARNING]
 > **Security: `.worktree.toml` is code from the repository.** A committed `.worktree.toml` can contain
@@ -84,7 +84,23 @@ unalias wt   # keep only w
   can pick the identity; the repo is always passed explicitly as `-R owner/repo`.
 - `zsh` or POSIX `sh` / `bash` (required)
 - `fzf` (optional — interactive worktree switcher)
-- `tmux` (optional — `w dev` sessions)
+- `tmux` (optional — `w dev` sessions), 2.1 or newer
+
+### Supported environments
+
+What the tests run on. "CI" means a job in `.github/workflows/ci.yml` runs it; "local" means it was run by hand
+while writing this section.
+
+| | Supported | How it is tested |
+|---|---|---|
+| `w.sh` shells | any POSIX sh, bash 3.2 (the macOS system bash) and newer | `make shells`: the bats suites with `w.sh`, `install.sh` and `scripts/build-release.sh` run under each shell (`TEST_SH`), including the real-tmux tests (tmux is installed in these legs and required). Local and CI (Ubuntu 24.04 and `ubuntu-latest`): dash, `bash --posix`, busybox ash, bash 5. CI only (macOS 15 and latest): `/bin/sh`, `/bin/bash` and `/bin/bash --posix` (bash 3.2), dash. The one test that needs job control (an interrupt removes the `w` temp file) always runs under bash. |
+| `w.zsh` | zsh 5.x | `tests/test-w.zsh`. Local: zsh 5.9. CI: the zsh of Ubuntu 24.04 and `ubuntu-latest` and of macOS 15 and latest. |
+| OS | macOS 15 and newer; Ubuntu 24.04 LTS and newer | CI only for macOS; Ubuntu 24.04 also local. macOS 14 is no longer covered: Apple no longer supports it and GitHub retired its runner image. Older Ubuntu releases (22.04) and other distributions are not CI-tested. |
+| tmux | 2.1 and newer | `make test-tmux` (the real-tmux bats tests, which run `w.sh`; the `w.zsh` suite has no per-version tmux leg). Local: tmux 2.1, 2.2, 2.6, 2.9a, 3.0a, 3.2a, 3.3a, 3.4, 3.5a and 3.8 pass; 1.9a and 2.0 fail (no exact `=name` targets). CI: 2.1 built from source (the floor, on any runner OS), the Ubuntu 24.04 and `ubuntu-latest` packages, Homebrew's tmux. |
+| git | 2.31 and newer (`git rev-parse --path-format=absolute`) | Not verified at the floor: only git 2.43 (local) and the runners' git are tested. |
+
+Not tested, so not claimed: native Windows (WSL is Linux), Intel macOS, Linux distributions other than Ubuntu,
+git versions other than the runners' and the local one.
 
 ## Usage
 
@@ -269,8 +285,19 @@ bats tests/test-release.bats # BATS suite (scripts/build-release.sh; needs GNU t
 zsh tests/test-w.zsh   # zsh-specific suite (w.zsh)
 ```
 
-Install test dependencies with `make deps` (requires Homebrew). The tests never start a real tmux server.
-`make lint` runs shellcheck on `w.sh`, `install.sh` and the bats suites.
+Install test dependencies with `make deps` (requires Homebrew). The tests never touch your tmux server: the
+ones that need tmux start a private server under a temporary `TMUX_TMPDIR` and stop it afterwards.
+`make lint` runs shellcheck on `w.sh`, `install.sh`, the scripts in `scripts/`, the bats suites and the
+`tests/shell-under-test.*` helpers.
+
+Under other shells (`w.sh`, `install.sh` and `build-release.sh` run under the shell, bats itself under bash):
+
+```sh
+make shells                                 # dash, bash --posix, busybox ash, bash (a missing one is skipped)
+make shells SHELLS="/bin/sh,/bin/bash"      # any list, comma separated
+TEST_SH=dash bats tests/test-w.bats         # one suite under one shell
+make test-tmux TMUX_BIN=/path/to/tmux       # only the real-tmux tests, against that tmux
+```
 
 ## Releasing
 
