@@ -40,7 +40,7 @@ its tag.
   config (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`) and point the test remotes' `HEAD` at `main`.
   On the GitHub runners, which have no `user.name`/`user.email`, every test that commits failed in setup
   ("Author identity unknown"); with git's default `init.defaultBranch` (master) two clones of the test remote
-  had no checkout.
+  had no checkout. The suites now pass with no global or system git config, and the shells and tmux legs pass.
 - The tests that kill a running `worktree` (or `_w_load_config`) no longer leave processes behind. Killing the
   shell left its subshells and the setup command's `sleep` loop running; the loop waited for a release file that
   teardown deleted, so it never ended, and it held fds inherited from bats. The tests now record the process tree
@@ -55,6 +55,8 @@ its tag.
   pane (`echo A1""MARK`) or its output (`A1MARK`), so a command in the wrong window still fails it, and on failure
   it prints every window's id, name and pane text, `tmux -V`, `uname -a` and `/bin/sh`. `w.sh` and `w.zsh` were
   not at fault: the failing run's diagnostics showed each command in its own window.
+- CI timeouts raised to fit the measured run times: `test` 40 min (step 25), `shells` and `shells-macos` 60 min
+  (`make shells` step 40, zsh suite step 10), `tmux` 30 min (step 15).
 - `w.sh`: `worktree` no longer leaves a `w-cd.*` file in `$TMPDIR` when it is killed mid-run. The file that
   carries the directory to `cd` into out of the command's subshell is now opened (to write on fd 9, to read back
   on fd 8) and removed before the command starts, so it has no name while the command runs; no trap is set in the caller and
