@@ -4,7 +4,8 @@
 # Place this file in your repo root (commit it or .gitignore it).
 #
 # Lifecycle:
-#   worktree add <branch>  → runs matching profile's setup commands (once)
+#   worktree add <branch>  → runs matching profile's setup commands (once), only with
+#                            WORKTREE_ALLOW_REPO_COMMANDS=1; otherwise lists and skips them
 #   worktree dev           → runs pre commands, then opens tmux windows
 
 # Base branch for new worktrees. Auto-detected from origin HEAD if omitted.
