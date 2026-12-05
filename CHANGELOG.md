@@ -8,6 +8,11 @@ its tag.
 
 ### Added
 
+- `worktree sync` (`w sync`): fetch origin and fast-forward the default-branch worktree under `<repo>-worktrees/`
+  with `git merge --ff-only`. It never stashes, resets or merges; it exits 2 and leaves the tree alone when the
+  worktree is dirty with a fast-forward pending, ahead of or diverged from origin, or on another branch. A default
+  branch checked out outside `<repo>-worktrees/` (for example the main checkout) is fetched only, and the command to
+  update it by hand is printed. `sync` is now a reserved subcommand (`w add sync` still creates a branch of that name).
 - README "Supported environments": POSIX sh and bash 3.2+ (the macOS system bash) for `w.sh`, zsh 5.x for
   `w.zsh`, macOS 15+, Ubuntu 24.04 LTS and newer, tmux 2.1+, git 2.31+ (not verified at that floor), each with
   what tests it and where; native Windows, Intel macOS and other distributions are not covered.

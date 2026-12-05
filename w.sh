@@ -9,6 +9,7 @@
 #   worktree rm  [<branch>]         remove worktree
 #   worktree ls  [--all]            list worktrees
 #   worktree cd  <branch>           cd into existing worktree
+#   worktree sync                   fast-forward the default-branch worktree to origin
 #   worktree dev [<branch>]         launch tmux dev session from .worktree.toml
 #   worktree                        interactive switcher (fzf, current repo)
 #   worktree --all                  interactive switcher (fzf, all repos)
@@ -818,6 +819,131 @@ EOF
   tmux attach-session -t "=$session_name"
 )
 
+# ── Sync ───────────────────────────────────────────────────────────
+# Fast-forward the default-branch worktree (located via git worktree list) to
+# origin so local work is never based on a stale tree.
+#
+# Exit codes: 0 synced / already current / nothing to sync / main checkout
+#               holds the default branch (fetched only, printed how to update)
+#             1 fetch failed (offline) or bad usage
+#             2 invariant breach (dirty with fast-forward pending, ahead/diverged,
+#               off-branch, or no origin/<default>); nothing is discarded
+_w_sync() (
+  repo="$1" wts_dir="$2" arg="${3:-}"
+
+  case "$arg" in
+    ""|--help|-h) ;;
+    *) echo "usage: w sync" >&2; return 1 ;;
+  esac
+  if [ "$arg" = "--help" ] || [ "$arg" = "-h" ]; then
+    cat <<'HELP'
+Usage: w sync
+
+Fetch origin and fast-forward the default-branch worktree (found via
+`git worktree list`) with `git merge --ff-only`.
+
+  - Never merge-commits, resets, or discards work.
+  - If the worktree is already current, nothing is touched, even if dirty.
+  - If a fast-forward is pending and the worktree is dirty, nothing is
+    touched, not even stashed, and sync exits 2: commit or stash first.
+  - If it is ahead of / diverged from origin or on another branch,
+    nothing is touched (exit 2).
+  - Ignored files are never overwritten by the fast-forward.
+  - Only worktrees under <repo>-worktrees/ are updated. If the default
+    branch is checked out elsewhere (the main repository itself, or a
+    worktree added outside <repo>-worktrees/), that working tree is never
+    touched: sync fetches, prints the command to update it by hand, and
+    exits 0.
+  - If it does not exist, only the fetch runs.
+HELP
+    return 0
+  fi
+
+  def=$(_w_base_branch "$repo")
+  if [ -z "$def" ] || [ "$def" = "HEAD" ]; then
+    echo "  ❌ Cannot resolve the default branch (set base_branch in .worktree.toml)" >&2
+    return 1
+  fi
+
+  echo "📡 Fetching origin..."
+  if ! ferr=$(git -C "$repo" fetch --prune origin 2>&1 >/dev/null); then
+    echo "  ❌ Fetch failed:" >&2
+    [ -n "$ferr" ] && printf '%s\n' "$ferr" | sed 's/^/     /' >&2
+    return 1
+  fi
+
+  # Locate the default-branch worktree (main checkout or any linked one)
+  dest="" line="" wt_path=""
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) wt_path="${line#worktree }" ;;
+      "branch refs/heads/$def") dest="$wt_path"; break ;;
+    esac
+  done <<EOF_WT
+$(git -C "$repo" worktree list --porcelain 2>/dev/null)
+EOF_WT
+  # Standard location holding another branch: report it instead of skipping
+  if [ -z "$dest" ] && [ -e "$wts_dir/$def/.git" ]; then
+    dest="$wts_dir/$def"
+  fi
+  if [ -z "$dest" ] || [ ! -d "$dest" ]; then
+    echo "  ⏭  No worktree for '$def' — fetched only"
+    return 0
+  fi
+
+  # Only worktrees under <repo>-worktrees/ are ever updated. The main
+  # repository's own working tree is never touched.
+  case "$dest" in
+    "$wts_dir"/*) ;;
+    *)
+      echo "  ⏭  '$def' is checked out outside <repo>-worktrees/ ($dest) — fetched only, not updated"
+      echo "     Update it yourself: git -C \"$dest\" merge --ff-only origin/$def"
+      return 0 ;;
+  esac
+
+  cur=$(git -C "$dest" symbolic-ref --short -q HEAD)
+  if [ "$cur" != "$def" ]; then
+    echo "  ❌ $dest is on '${cur:-detached HEAD}', expected '$def' — not touched" >&2
+    return 2
+  fi
+
+  if ! git -C "$dest" rev-parse -q --verify "refs/remotes/origin/$def" >/dev/null 2>&1; then
+    echo "  ❌ origin/$def does not exist after fetch" >&2
+    return 2
+  fi
+
+  ahead=$(git -C "$dest" rev-list --count "origin/$def..HEAD" 2>/dev/null)
+  if [ "${ahead:-1}" != "0" ]; then
+    echo "  ❌ $dest has commits not on origin/$def — not fast-forwarded, nothing touched" >&2
+    echo "     Preserve them on a branch, then reset (sync does not do this for you):" >&2
+    echo "       git -C \"$dest\" branch <branch> && git -C \"$dest\" reset --keep origin/$def" >&2
+    echo "     then: w <branch>   (commits stay safe on <branch>)" >&2
+    return 2
+  fi
+
+  behind=$(git -C "$dest" rev-list --count "HEAD..origin/$def" 2>/dev/null)
+  if [ "${behind:-0}" = "0" ]; then
+    echo "  ✅ $def already current at $(git -C "$dest" rev-parse --short HEAD)"
+    return 0
+  fi
+
+  # A fast-forward is pending. A dirty tree is never stashed or reset:
+  # report and stop.
+  if [ -n "$(git -C "$dest" status --porcelain)" ]; then
+    echo "  ❌ $dest has uncommitted or untracked changes and is behind origin/$def — not fast-forwarded, nothing touched" >&2
+    echo "     Commit or stash them yourself, then run: w sync" >&2
+    return 2
+  fi
+
+  if git -C "$dest" merge --ff-only --no-overwrite-ignore "origin/$def" >/dev/null 2>&1; then
+    echo "  ✅ $def is at $(git -C "$dest" rev-parse --short HEAD)"
+  else
+    echo "  ❌ Fast-forward of $def failed" >&2
+    return 2
+  fi
+)
+
+
 # ── Core commands ──────────────────────────────────────────────────
 #
 # POSIX sh has no `local`, so worktree runs each command in a subshell
@@ -880,6 +1006,7 @@ _w_main() {
         ls)  _w_ls "" "$2"; return ;;
         cd)  _w_cd "" "$2"; return ;;
         dev) _w_dev_cmd "" "" "$2"; return ;;
+        sync) _w_sync "" "" "$2"; return ;;
       esac ;;
   esac
 
@@ -899,6 +1026,7 @@ _w_main() {
     ls)  _w_ls  "$W_MAIN_REPO" "${2:-}" ;;
     cd)  _w_cd  "$W_WORKTREES_DIR" "${2:-}" ;;
     dev) _w_dev_cmd "$W_MAIN_REPO" "$W_WORKTREES_DIR" "${2:-}" ;;
+    sync) _w_sync "$W_MAIN_REPO" "$W_WORKTREES_DIR" "${2:-}" ;;
     "")  _w_fzf "$W_MAIN_REPO" "$W_WORKTREES_DIR" ;;
     *)   _w_go  "$W_MAIN_REPO" "$W_WORKTREES_DIR" "$1" ;;
   esac
@@ -1453,6 +1581,7 @@ _w_help() (
   printf "       ${cyan}worktree${reset} ${yellow}rm${reset}  [<branch>]     remove a worktree ${dim}(prompts to delete branch)${reset}\n"
   printf "       ${cyan}worktree${reset} ${yellow}ls${reset} [--all]         list worktrees ${dim}(--all for all repos)${reset}\n"
   printf "       ${cyan}worktree${reset} ${yellow}cd${reset}  <branch>       cd into an existing worktree\n"
+  printf "       ${cyan}worktree${reset} ${yellow}sync${reset}               fetch + fast-forward the default-branch worktree\n"
   printf "       ${cyan}worktree${reset} ${yellow}dev${reset} [<branch>]     launch tmux dev session from .worktree.toml\n"
   printf "       ${cyan}worktree${reset} ${yellow}help${reset}               show this help\n\n"
   printf "${bold}ALIASES${reset}\n"
