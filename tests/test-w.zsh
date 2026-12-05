@@ -587,6 +587,174 @@ TOML
   )
 }
 
+test_switch_from_git() {
+  echo "── w cd / w <branch> / w add: existing worktree found with git ──"
+  local repo
+  repo=$(setup_repo "swg")
+  local wts="$TEST_ROOT/swg-worktrees"
+  git -C "$repo" worktree add -q -b feature/cdflat "$wts/cd-flat"
+  git -C "$repo" worktree add -q -b bar "$wts/foo"
+  git -C "$repo" worktree add -q -b foo "$wts/other"
+  git -C "$repo" branch lonely
+  mkdir -p "$wts/lonely"
+  git -C "$repo" worktree add -q -b gone "$wts/gone-dir"
+  rm -rf "$wts/gone-dir"
+
+  (
+    local output rc
+    cd "$repo"
+    w cd feature/cdflat
+    assert_eq "cd <slash branch> goes to the dir git has it in" "$wts/cd-flat" "$PWD"
+    cd "$repo"
+    w cd foo
+    assert_eq "cd foo goes to the worktree with branch foo, not the dir named foo" "$wts/other" "$PWD"
+    output=$(w cd main 2>&1); rc=$?
+    assert_exit_code "cd main succeeds" "0" "$rc"
+    assert_contains "cd main says it is the main working tree" "$output" "checked out in the main working tree"
+    w cd main 2>/dev/null
+    assert_eq "cd main goes to the main working tree" "$repo" "$PWD"
+    output=$(w cd lonely 2>&1); rc=$?
+    assert_exit_code "cd to a branch with no worktree fails" "1" "$rc"
+    assert_contains "cd says the branch has no worktree" "$output" "No worktree has branch 'lonely' checked out"
+    w cd lonely >/dev/null 2>&1
+    assert_eq "cd to a branch with no worktree stays put" "$repo" "$PWD"
+    output=$(w cd gone 2>&1); rc=$?
+    assert_exit_code "cd to a pruned-away worktree fails" "1" "$rc"
+    assert_contains "cd names the unusable worktree" "$output" \
+      "git lists branch 'gone' as checked out in $wts/gone-dir, which is not a usable worktree"
+    output=$(w rm gone 2>&1); rc=$?
+    assert_exit_code "rm of a pruned-away worktree fails" "1" "$rc"
+    assert_contains "rm names the unusable worktree" "$output" \
+      "git lists branch 'gone' as checked out in $wts/gone-dir, which is not a usable worktree"
+    printf '[profile.default]\nbranches = "*"\n' > "$repo/.worktree.toml"
+    output=$(w dev gone 2>&1); rc=$?
+    assert_exit_code "dev of a pruned-away worktree fails" "1" "$rc"
+    assert_contains "dev names the unusable worktree" "$output" \
+      "git lists branch 'gone' as checked out in $wts/gone-dir, which is not a usable worktree"
+  )
+
+  git -C "$repo" worktree add -q -b feature/goflat "$wts/go-flat"
+  git -C "$repo" branch feature/fresh
+  (
+    local output rc
+    cd "$repo"
+    output=$(w feature/goflat 2>&1); rc=$?
+    assert_exit_code "w <branch> elsewhere succeeds" "0" "$rc"
+    [[ "$output" != *"Creating worktree"* ]] && pass "w <branch> elsewhere creates nothing" \
+      || fail "w <branch> elsewhere created a worktree"
+    assert_dir_not_exists "w <branch> elsewhere makes no <worktrees>/<branch>" "$wts/feature/goflat"
+    w feature/goflat >/dev/null 2>&1
+    assert_eq "w <branch> goes to the dir git has it in" "$wts/go-flat" "$PWD"
+
+    cd "$wts/go-flat"
+    output=$(w main 2>&1); rc=$?
+    assert_exit_code "w main succeeds" "0" "$rc"
+    [[ "$output" != *"Creating worktree"* && "$output" != *fatal* ]] && pass "w main creates nothing" \
+      || fail "w main tried to create a worktree: $output"
+    assert_dir_not_exists "w main makes no <worktrees>/main" "$wts/main"
+    w main >/dev/null 2>&1
+    assert_eq "w main goes to the main working tree" "$repo" "$PWD"
+
+    w feature/fresh >/dev/null 2>&1
+    assert_eq "w <branch with no worktree> creates <worktrees>/<branch>" "$wts/feature/fresh" "$PWD"
+
+    cd "$repo"
+    output=$(w add feature/goflat 2>&1); rc=$?
+    assert_exit_code "add of a branch checked out elsewhere succeeds" "0" "$rc"
+    assert_contains "add says it already exists" "$output" "Already exists"
+    w add feature/goflat >/dev/null 2>&1
+    assert_eq "add switches to the dir git has it in" "$wts/go-flat" "$PWD"
+
+    output=$(w add main 2>&1); rc=$?
+    assert_exit_code "add main succeeds" "0" "$rc"
+    [[ "$output" != *fatal* ]] && pass "add main does not fail in git" || fail "add main: $output"
+    [[ "$output" != *"Already exists"* ]] && pass "add main prints one switching message" || fail "add main: $output"
+    assert_dir_not_exists "add main makes no <worktrees>/main" "$wts/main"
+
+    cd "$repo"
+    git -C "$repo" worktree remove "$wts/other"
+    output=$(w add foo 2>&1); rc=$?
+    assert_exit_code "add foo with \$wts/foo holding bar fails" "1" "$rc"
+    assert_contains "add foo says the dir is taken" "$output" \
+      "$wts/foo already exists but does not have branch 'foo' checked out"
+    assert_eq "add foo leaves bar's worktree alone" "refs/heads/bar" "$(git -C "$wts/foo" symbolic-ref HEAD)"
+    w add foo >/dev/null 2>&1
+    assert_eq "add foo stays put" "$repo" "$PWD"
+  )
+}
+
+# _zt_tree PID: PID and all its descendants (ps -A -o pid= -o ppid=, POSIX).
+# Taken before PID is killed: its orphans are re-parented and lost after.
+_zt_tree() {
+  ps -A -o pid= -o ppid= | awk -v root="$1" '
+    { kids[$2] = kids[$2] " " $1 }
+    END {
+      todo = root; out = ""
+      while (todo != "") {
+        n = split(todo, a, " "); todo = ""
+        for (i = 1; i <= n; i++) { out = out " " a[i]; todo = todo " " kids[a[i]] }
+        sub(/^ +/, "", todo)
+      }
+      print out
+    }'
+}
+
+# _zt_stop PID...: TERM the pids, wait until none is alive (a zombie counts as
+# gone), KILL what is left after ~10s. An orphan left running would hold the
+# caller's fds and keep `make test | ...` (and a CI job) from finishing.
+_zt_stop() {
+  local p alive n=0
+  (( $# )) || return 0
+  kill -TERM "$@" 2>/dev/null
+  while :; do
+    alive=()
+    for p in "$@"; do
+      case "$(ps -o stat= -p "$p" 2>/dev/null)" in
+        ""|Z*) ;;
+        *) alive+=("$p") ;;
+      esac
+    done
+    (( ${#alive} )) || break
+    if (( n >= 100 )); then kill -KILL "${alive[@]}" 2>/dev/null; break; fi
+    sleep 0.1; (( n++ ))
+  done
+  return 0
+}
+
+# w.zsh's worktree runs in the caller's shell and cd's directly: unlike w.sh
+# it needs no file to pass the directory out, and creates none, even killed.
+test_no_cd_temp_file() {
+  echo "── worktree creates no temp file (w.zsh) ──"
+  local repo
+  repo=$(setup_repo "nocd")
+  local tmp="$TEST_ROOT/nocd-tmp"
+  mkdir -p "$tmp"
+  cat > "$repo/.worktree.toml" <<TOML
+[profile.default]
+branches = "*"
+
+[[profile.default.setup]]
+run = "touch '$TEST_ROOT/nocd-started'; n=0; while [ ! -e '$TEST_ROOT/nocd-release' ] && [ -d '$TEST_ROOT' ] && [ \$n -lt 120 ]; do sleep 1; n=\$((n + 1)); done"
+TOML
+  (
+    cd "$repo"
+    TMPDIR="$tmp" w cd main >/dev/null 2>&1
+    assert_eq "w cd leaves TMPDIR empty" "" "$(ls -A "$tmp")"
+  )
+  WORKTREE_ALLOW_REPO_COMMANDS=1 TMPDIR="$tmp" zsh -c 'source "$1"; cd "$2" && worktree add killed' zsh \
+    "$SCRIPT_DIR/../w.zsh" "$repo" </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
+  local pid=$! n=0 tree
+  while [[ ! -e "$TEST_ROOT/nocd-started" ]] && (( n < 100 )); do sleep 0.1; (( n++ )); done
+  tree=$(_zt_tree "$pid")
+  kill -TERM "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  # Killing the shell leaves its subshells (the setup command and its sleep)
+  # running as orphans: release them, then stop them and wait until they are gone.
+  touch "$TEST_ROOT/nocd-release"
+  _zt_stop ${=tree}
+  assert_eq "worktree killed mid-run leaves TMPDIR empty" "" "$(ls -A "$tmp")"
+}
+
 test_dev_guess_from_worktree() {
   echo "── w dev (no branch: derived from the worktree) ──"
   local repo
@@ -653,15 +821,84 @@ TOML
     assert_exit_code "dev in a # and ; worktree succeeds" "0" "$rc"
     session="dev-dir-issue_S_-930425293"
     want="${wts:P}/issue##S;/"
-    if grep -qxF -- "new-session -d -s $session -c $want -n shell" "$bin/tmux.log"; then
+    if grep -qxF -- "new-session -d -s $session -c $want -n shell -P -F #{window_id}" "$bin/tmux.log"; then
       pass "new-session gets the escaped -c directory"
     else
       fail "new-session -c is not the escaped directory (want $want): $(grep new-session "$bin/tmux.log")"
     fi
-    if grep -qxF -- "new-window -t =$session: -n server -c $want" "$bin/tmux.log"; then
+    if grep -qxF -- "new-window -t =$session: -n server -c $want -P -F #{window_id}" "$bin/tmux.log"; then
       pass "new-window gets the escaped -c directory"
     else
       fail "new-window -c is not the escaped directory (want $want): $(grep new-window "$bin/tmux.log")"
+    fi
+  )
+}
+
+test_rm_confirm_names_shared_session() {
+  echo "── w rm: the confirmation names a profile's shared session ──"
+  local repo
+  repo=$(setup_repo "rm-shared")
+  cat > "$repo/.worktree.toml" <<'TOML'
+[profile.fe]
+branches = "fe/*"
+session = "shared"
+
+[profile.default]
+branches = "*"
+TOML
+  (
+    cd "$repo"
+    w add fe/one >/dev/null 2>&1
+    w add plain >/dev/null 2>&1
+    cd "$repo"
+    local output
+    output=$(echo no | w rm fe/one 2>&1)
+    assert_contains "rm of an override branch says the session is shared" "$output" "kills the tmux session 'shared'"
+    output=$(echo no | w rm plain 2>&1)
+    assert_contains "rm of a default-session branch still prompts" "$output" "Type the name to confirm"
+    if [[ "$output" == *"kills the tmux session"* ]]; then
+      fail "rm of a default-session branch mentions a shared session: $output"
+    else
+      pass "rm of a default-session branch says nothing about a shared session"
+    fi
+  )
+}
+
+test_dev_prints_no_window_ids() {
+  echo "── w dev: several windows print no stray wid= lines ──"
+  # `local wid` declared again for each window prints `wid=@N` in zsh.
+  local repo
+  repo=$(setup_repo "dev-wid")
+  cat > "$repo/.worktree.toml" <<'TOML'
+[profile.default]
+branches = "*"
+
+[[profile.default.windows]]
+name = "one"
+run = "echo 1"
+
+[[profile.default.windows]]
+name = "two"
+run = "echo 2"
+
+[[profile.default.windows]]
+name = "three"
+run = "echo 3"
+TOML
+  local bin="$TEST_ROOT/dev-wid-bin"
+  _zt_fake_tmux "$bin"
+  (
+    cd "$repo"
+    w add widfeat >/dev/null 2>&1
+    cd "$TEST_ROOT/dev-wid-worktrees/widfeat"
+    local output rc
+    output=$(PATH="$bin:$PATH" w dev 2>/dev/null); rc=$?
+    assert_exit_code "dev with three windows succeeds" "0" "$rc"
+    assert_eq "three windows were created" "3" "$(grep -c '^new-window' "$bin/tmux.log")"
+    if print -r -- "$output" | grep -q 'wid='; then
+      fail "dev printed a wid= line: $output"
+    else
+      pass "dev prints no wid= line"
     fi
   )
 }
@@ -1662,6 +1899,8 @@ TOML
   )
 }
 
+# Logs each call; like tmux, new-session and new-window with -P print an id
+# (@0, @1, ...) for the window they create.
 _zt_fake_tmux() {
   local bin="$1"
   mkdir -p "$bin"
@@ -1669,6 +1908,9 @@ _zt_fake_tmux() {
 #!/bin/sh
 printf '%s\n' "\$*" >> "$bin/tmux.log"
 [ "\$1" = has-session ] && exit 1
+case " \$* " in
+  *" -P "*) n=\$(grep -c -- ' -P ' "$bin/tmux.log"); echo "@\$((n - 1))" ;;
+esac
 exit 0
 FAKE
   chmod +x "$bin/tmux"
@@ -1893,6 +2135,150 @@ TOML
     _zt_tmux_has "$s" && fail "rm left the session $s" || pass "rm kills the session tmux stored"
   )
   "$REAL_TMUX" kill-session -t "=$s" >/dev/null 2>&1
+}
+
+# The pane text of the window named $2 in session $1, once it shows $3 (polled
+# for up to 10s: the window's shell runs the typed command when it starts);
+# with no $3, as it is now. -J joins the lines tmux wrapped at the pane's width
+# (80 columns when detached), so a long prompt cannot split a command in two.
+_zt_window_text() {
+  local id n=0 text
+  # one window per line: its id, a space, its name (tmux escapes a tab in -F)
+  id=$("$REAL_TMUX" list-windows -t "=$1" -F '#{window_id} #{window_name}' 2>/dev/null |
+    awk -v n="$2" '{ id = $1; sub(/^[^ ]* /, ""); if ($0 == n) print id }')
+  [[ -n "$id" ]] || return 1
+  while (( n < 50 )); do
+    text=$("$REAL_TMUX" capture-pane -p -J -t "$id" 2>/dev/null)
+    [[ "$text" == *"${3:-}"* ]] && break
+    sleep 0.2; (( n++ ))
+  done
+  print -r -- "$text"
+}
+
+# Whether pane text $1 shows the command of the window tagged $2 (A1, C2 or
+# P3) and no other window's; with $2 empty, no command at all. A command shows
+# as the line typed into the pane (echo A1""MARK) or what it printed (A1MARK),
+# never as the bare tag: tmux starts each window's sh as a login shell, so on
+# macOS /etc/profile sources /etc/bashrc, whose PS1 ('\h:\W \u\$ ') shows the
+# runner's random hostname (sjc20-...-BA1F55C42D57 has an A1 in it).
+_zt_shows_only() {
+  local tag
+  for tag in A1 C2 P3; do
+    if [[ "$tag" == "$2" ]]; then
+      [[ "$1" == *${tag}MARK* || "$1" == *${tag}'""MARK'* ]] || return 1
+    else
+      [[ "$1" == *${tag}MARK* || "$1" == *${tag}'""MARK'* ]] && return 1
+    fi
+  done
+  return 0
+}
+
+# A window name with '.' (a pane separator) or ':' (a session separator) broke
+# `=session:name` targets, so its command went nowhere; windows are now
+# targeted by the id tmux prints when it creates them.
+test_tmux_window_names() {
+  echo "── tmux: window commands reach their window, whatever its name ──"
+  if [[ -z "$REAL_TMUX" ]]; then
+    echo "  (skipped: tmux not installed)"
+    return 0
+  fi
+  local repo
+  repo=$(setup_repo "wn")
+  local wts="$TEST_ROOT/wn-worktrees"
+  cat > "$repo/.worktree.toml" <<'TOML'
+[profile.default]
+branches = "*"
+
+[[profile.default.windows]]
+name = "a.b"
+run = "echo A1""MARK"
+
+[[profile.default.windows]]
+name = "c:d"
+run = "echo C2""MARK"
+
+[[profile.default.windows]]
+name = "plain"
+run = "echo P3""MARK"
+TOML
+  local bin="$TEST_ROOT/wn-bin" s=wn-winnames
+  _zt_attach_logging_tmux "$bin"
+  mkdir -p "$TEST_ROOT/wn-home"
+  (
+    cd "$repo"
+    w add winnames >/dev/null 2>&1
+    cd "$wts/winnames"
+    # the windows' shells: sh with no ~/.profile or $ENV, so only the typed
+    # commands run (tmux starts them as login shells, so a system profile still
+    # may, e.g. macOS /etc/bashrc's PS1: see _zt_shows_only)
+    export SHELL=/bin/sh HOME="$TEST_ROOT/wn-home" ENV=
+    local output rc t
+    output=$(WORKTREE_ALLOW_REPO_COMMANDS=1 PATH="$bin:$PATH" w dev 2>&1); rc=$?
+    assert_exit_code "dev with . and : in window names succeeds" "0" "$rc"
+    assert_eq "dev attaches its session" "$s" "$(<"$bin/attach.log")"
+    assert_eq "window names are kept as written" "shell a.b c:d plain " \
+      "$("$REAL_TMUX" list-windows -t "=$s" -F '#W' 2>/dev/null | tr '\n' ' ')"
+    assert_eq "the shell window is selected" "1shell" \
+      "$("$REAL_TMUX" list-windows -t "=$s" -F '#{window_active}#W' 2>/dev/null | grep '^1')"
+    t=$(_zt_window_text "$s" a.b A1MARK)
+    _zt_shows_only "$t" A1 && pass "a.b gets its own command" || fail "a.b pane: $t"
+    t=$(_zt_window_text "$s" c:d C2MARK)
+    _zt_shows_only "$t" C2 && pass "c:d gets its own command" || fail "c:d pane: $t"
+    t=$(_zt_window_text "$s" plain P3MARK)
+    _zt_shows_only "$t" P3 && pass "plain gets its own command" || fail "plain pane: $t"
+    t=$(_zt_window_text "$s" shell)
+    _zt_shows_only "$t" '' && pass "the shell window gets no command" || fail "shell pane: $t"
+  )
+  "$REAL_TMUX" kill-session -t "=$s" >/dev/null 2>&1
+}
+
+# A profile's `session` override names the session w dev makes; w rm must
+# look it up the same way and kill that session, not the default name.
+test_rm_session_override() {
+  echo "── tmux: w rm kills the profile's session override ──"
+  if [[ -z "$REAL_TMUX" ]]; then
+    echo "  (skipped: tmux not installed)"
+    return 0
+  fi
+  local repo
+  repo=$(setup_repo "so")
+  local wts="$TEST_ROOT/so-worktrees"
+  cat > "$repo/.worktree.toml" <<'TOML'
+[profile.fe]
+branches = "fe/*"
+session = "custom.sess"
+
+[[profile.fe.windows]]
+name = "server"
+
+[profile.default]
+branches = "*"
+TOML
+  local bin="$TEST_ROOT/so-bin"
+  _zt_attach_logging_tmux "$bin"
+  (
+    cd "$repo"
+    w add fe/login >/dev/null 2>&1
+    cd "$wts/fe/login"
+    local output rc
+    output=$(PATH="$bin:$PATH" w dev 2>&1); rc=$?
+    assert_exit_code "dev with a session override succeeds" "0" "$rc"
+    assert_eq "dev attaches the override session" "custom_sess" "$(<"$bin/attach.log")"
+    _zt_tmux_session so-fe-login
+    _zt_tmux_session custom_sess-2
+    cd "$repo"
+    echo "fe/login" | w rm fe/login >/dev/null 2>&1
+    assert_dir_not_exists "rm removed the worktree" "$wts/fe/login"
+    _zt_tmux_has custom_sess && fail "rm left the override session custom_sess" \
+      || pass "rm kills the override session"
+    _zt_tmux_has so-fe-login && pass "rm keeps the session with the default name" \
+      || fail "rm killed so-fe-login instead of the override"
+    _zt_tmux_has custom_sess-2 && pass "rm keeps a longer session next to the override" \
+      || fail "rm killed custom_sess-2"
+  )
+  "$REAL_TMUX" kill-session -t "=so-fe-login" >/dev/null 2>&1
+  "$REAL_TMUX" kill-session -t "=custom_sess-2" >/dev/null 2>&1
+  "$REAL_TMUX" kill-session -t "=custom_sess" >/dev/null 2>&1
 }
 
 # ── gh command override ───────────────────────────────────────────
@@ -2241,9 +2627,15 @@ test_setup_skipped_by_default
 test_dev_commands_gated
 test_dev_guess_from_worktree
 test_dev_tmux_dir_escaped
+test_rm_confirm_names_shared_session
+test_dev_prints_no_window_ids
 test_branch_arg_from_git
+test_switch_from_git
+test_no_cd_temp_file
 test_tmux_exact_match
 test_tmux_names
+test_tmux_window_names
+test_rm_session_override
 test_gh_override
 test_sync
 

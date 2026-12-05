@@ -91,7 +91,9 @@ _w_worktree_branch() {
 # worktree outside it is not ours to touch (same rule as the no-branch form).
 # Fails with 1 when no worktree has the branch, with 2 (printing its path)
 # when only the main working tree has it, and with 3 (printing its path) when
-# the worktree is not under $3.
+# the worktree is not under $3, and with 4 (printing the path git records) when
+# git lists the branch in a worktree that is missing or fails those checks (e.g.
+# a deleted directory not yet pruned).
 # Paths are made physical with the :P modifier, not `cd && pwd -P`, so a
 # chpwd hook or cd wrapper cannot add output to them.
 _w_branch_worktree_path() {
@@ -101,15 +103,15 @@ _w_branch_worktree_path() {
     $0 == "branch " ENVIRON["W_REF"] { print wt; rc = (n == 1) ? 2 : 0; found = 1; exit }
     END { if (!found) exit 1; exit rc }') || rc=$?
   (( rc == 0 )) || { printf '%s' "$wt"; return $rc; }
-  [[ -n "$wt" && -d "$wt" ]] || return 1
-  top=$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null) || return 1
+  [[ -n "$wt" && -d "$wt" ]] || { printf '%s' "$wt"; return 4; }
+  top=$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null) || { printf '%s' "$wt"; return 4; }
   phys=${wt:P}
-  [[ "${top:P}" == "$phys" ]] || return 1
-  [[ "$(_w_worktree_branch "$wt")" == "$branch" ]] || return 1
-  common=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  [[ "${top:P}" == "$phys" ]] || { printf '%s' "$wt"; return 4; }
+  [[ "$(_w_worktree_branch "$wt")" == "$branch" ]] || { printf '%s' "$wt"; return 4; }
+  common=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { printf '%s' "$wt"; return 4; }
   local repocommon
-  repocommon=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
-  [[ "${common:P}" == "${repocommon:P}" ]] || return 1
+  repocommon=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { printf '%s' "$wt"; return 4; }
+  [[ "${common:P}" == "${repocommon:P}" ]] || { printf '%s' "$wt"; return 4; }
   printf '%s' "$phys"
   if [[ -n "$wtdir" ]]; then
     [[ -d "$wtdir" ]] || return 3
@@ -117,6 +119,32 @@ _w_branch_worktree_path() {
     [[ "$phys" == "$base"/?* ]] || return 3
   fi
   return 0
+}
+
+# Find the worktree for an EXISTING checkout of branch $2 in repo $1, for
+# commands that switch to it (w cd, w <branch>, w add). Prints the directory
+# and succeeds when git has the branch checked out in a worktree or in the
+# main working tree (saying so for the latter, and then returning 2 instead of
+# 0). Fails with 1, printing
+# nothing, when no worktree has it (the caller may then create one), and with
+# 3 after printing why to stderr when git lists it somewhere unusable.
+_w_switch_target() {
+  local dest rc=0
+  dest=$(_w_branch_worktree_path "$1" "$2") || rc=$?
+  case $rc in
+    0) printf '%s' "$dest" ;;
+    2) if [[ -d "$dest" ]]; then
+         echo "↩️  Branch '$2' is checked out in the main working tree — switching to $dest" >&2
+         printf '%s' "$dest"
+         return 2
+       else
+         echo "Branch '$2' is checked out in the main working tree ($dest), which is not a directory" >&2
+         return 3
+       fi ;;
+    1) return 1 ;;
+    *) echo "git lists branch '$2' as checked out in $dest, which is not a usable worktree of this repository (see: git worktree list; git worktree prune)" >&2
+       return 3 ;;
+  esac
 }
 
 # ── tmux session names ─────────────────────────────────────────────
@@ -165,6 +193,20 @@ _w_session_name() {
   local repo="$1" branch="$2" name="${3:-}"
   [[ -n "$name" ]] || name="${repo:t}-${branch//\//-}"
   _w_tmux_name "$name"
+}
+
+# The session `w dev` uses for branch $2 of repo $1: the `session` of the
+# profile .worktree.toml matches for the branch (the same lookup as w dev),
+# else the default. Only w rm calls this (it has to load the config itself);
+# w dev has the profile loaded already and calls _w_session_name with the
+# profile's `session`. Both end in _w_session_name with that same value, so
+# w rm kills the session w dev made. Runs in a subshell so the caller's loaded
+# config is untouched.
+_w_profile_session_name() {
+  (
+    _w_load_config "$1/.worktree.toml" "$2" >/dev/null 2>&1 || W_PROFILE=()
+    _w_session_name "$1" "$2" "${W_PROFILE[session]:-}"
+  )
 }
 
 # ── GitHub URL resolution ──────────────────────────────────────────
@@ -652,10 +694,17 @@ _w_dev() {
     _w_repo_commands_skipped window "${W_WINDOW_CMDS[@]}"
   fi
 
-  # Window 0: shell
-  tmux new-session -d -s "$session_name" -c "$(_w_tmux_dir "$dest")" -n "shell"
+  # Window 0: shell. Every window is targeted by the id tmux prints for it
+  # (@N), never by name: a name from .worktree.toml may contain '.' or ':',
+  # which split a `session:window.pane` target, or repeat another window's.
+  local shell_id
+  shell_id=$(tmux new-session -d -s "$session_name" -c "$(_w_tmux_dir "$dest")" -n "shell" -P -F '#{window_id}')
+  if [[ "$shell_id" != @* ]]; then
+    echo "  ❌ tmux did not report the new session's window — aborting session"
+    return 1
+  fi
 
-  local i
+  local i wid
   for (( i = 1; i <= ${#W_WINDOW_NAMES[@]}; i++ )); do
     local wname="${W_WINDOW_NAMES[$i]:-win$i}"
     local wdir="${W_WINDOW_DIRS[$i]}"
@@ -667,13 +716,15 @@ _w_dev() {
     wdir="${wdir:-$dest}"
 
     echo "  🪟 $wname"
-    tmux new-window -t "=$session_name:" -n "$wname" -c "$(_w_tmux_dir "$wdir")"
-    if [[ -n "$wcmd" ]] && (( allow )); then
-      tmux send-keys -t "=$session_name:$wname" "$wcmd" Enter
+    wid=$(tmux new-window -t "=$session_name:" -n "$wname" -c "$(_w_tmux_dir "$wdir")" -P -F '#{window_id}')
+    if [[ "$wid" != @* ]]; then
+      echo "  ⚠️  tmux did not report window $wname: its command is not sent"
+    elif [[ -n "$wcmd" ]] && (( allow )); then
+      tmux send-keys -t "$wid" "$wcmd" Enter
     fi
   done
 
-  tmux select-window -t "=${session_name}:shell"
+  tmux select-window -t "$shell_id"
   tmux attach-session -t "=$session_name"
 }
 
@@ -840,7 +891,7 @@ worktree() {
     add)      _w_add "$W_MAIN_REPO" "$W_WORKTREES_DIR" "${2:-}" ;;
     rm)       _w_rm "$W_MAIN_REPO" "$W_WORKTREES_DIR" "${2:-}" ;;
     ls)       _w_ls "$W_MAIN_REPO" "${2:-}" ;;
-    cd)       _w_cd "$W_WORKTREES_DIR" "${2:-}" ;;
+    cd)       _w_cd "$W_MAIN_REPO" "${2:-}" ;;
     dev)      _w_dev_cmd "$W_MAIN_REPO" "$W_WORKTREES_DIR" "${2:-}" ;;
     sync)     _w_sync "$W_MAIN_REPO" "$W_WORKTREES_DIR" "${2:-}" ;;
     "")       _w_fzf "$W_MAIN_REPO" "$W_WORKTREES_DIR" ;;
@@ -957,13 +1008,15 @@ _w_go() {
     return 1
   fi
 
-  # If the worktree exists, cd into it; otherwise create it
-  local dest="$wtdir/$branch"
-  if [[ -d "$dest" ]]; then
-    cd "$dest"
-  else
-    _w_add "$repo" "$wtdir" "$branch"
-  fi
+  # An existing checkout of the branch is wherever git has it; only a branch
+  # with no worktree gets a new one (from _w_add).
+  local dest rc=0
+  dest=$(_w_switch_target "$repo" "$branch") || rc=$?
+  case $rc in
+    0|2) cd "$dest" ;;
+    1) _w_add "$repo" "$wtdir" "$branch" ;;
+    *) return 1 ;;
+  esac
 }
 
 _w_add() {
@@ -990,7 +1043,8 @@ Create a new worktree and cd into it.
 The worktree is created at ../<repo>-worktrees/<branch> relative to the
 main repository.
 
-If the worktree already exists, just cd's into it.
+If the branch is already checked out (in a worktree wherever its directory
+is, or in the main working tree), just cd's into it.
 
 If a .worktree.toml exists, the matching profile's setup commands run
 after creation ONLY when WORKTREE_ALLOW_REPO_COMMANDS=1 is set; otherwise
@@ -1020,12 +1074,31 @@ EOF
     return 1
   fi
 
-  local dest="$wtdir/$branch"
+  # git refuses to check one branch out twice: if it is checked out already
+  # (in a worktree wherever it is, or in the main working tree), switch there.
+  local dest rc=0
+  dest=$(_w_switch_target "$repo" "$branch") || rc=$?
+  case $rc in
+    0) echo "↩️  Already exists — switching to $(_w_short_path "$dest")"
+       cd "$dest"
+       return 0 ;;
+    2) cd "$dest"
+       return 0 ;;
+    1) ;;
+    *) return 1 ;;
+  esac
 
-  if [[ -d "$dest" ]]; then
-    echo "↩️  Already exists — switching to $(_w_short_path "$dest")"
-    cd "$dest"
-    return 0
+  # No worktree has the branch: create one at <worktrees>/<branch>, but never
+  # in a path that is already taken (by another branch's worktree or anything
+  # else).
+  dest="$wtdir/$branch"
+  # An empty directory (what `w rm fe/x` leaves as `fe`) is not a taken path;
+  # rmdir refuses anything else, including a symlink; a name git rejects
+  # (`..`) is never a path to remove.
+  git check-ref-format "refs/heads/$branch" 2>/dev/null && rmdir "$dest" 2>/dev/null || :
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "$dest already exists but does not have branch '$branch' checked out (git lists no branch for a detached HEAD): not creating a worktree there"
+    return 1
   fi
 
   mkdir -p "$wtdir"
@@ -1173,6 +1246,8 @@ EOF
          return 1 ;;
       3) echo "Branch '$branch' is checked out in $dest, outside $wtdir; worktree only handles worktrees under $wtdir"
          return 1 ;;
+      4) echo "git lists branch '$branch' as checked out in $dest, which is not a usable worktree of this repository (see: git worktree list; git worktree prune)" >&2
+         return 1 ;;
       *) echo "No worktree has branch '$branch' checked out (see: worktree ls)"
          return 1 ;;
     esac
@@ -1225,6 +1300,8 @@ EOF
          return 1 ;;
       3) echo "Branch '$branch' is checked out in $dest, outside $wtdir; worktree only handles worktrees under $wtdir"
          return 1 ;;
+      4) echo "git lists branch '$branch' as checked out in $dest, which is not a usable worktree of this repository (see: git worktree list; git worktree prune)" >&2
+         return 1 ;;
       *) echo "No worktree has branch '$branch' checked out (see: worktree ls)"
          return 1 ;;
     esac
@@ -1235,7 +1312,16 @@ EOF
     return 1
   fi
 
+  # The session w dev made for this branch (profile `session` override
+  # included).
+  local session_name default_session
+  session_name=$(_w_profile_session_name "$repo" "$branch")
+  default_session=$(_w_session_name "$repo" "$branch" "")
+
   echo "This will remove worktree AND delete branch '$branch'."
+  if [[ "$session_name" != "$default_session" ]]; then
+    echo "It also kills the tmux session '$session_name', which the profile's session setting shares between every branch it matches (windows open on other worktrees close too)."
+  fi
   echo -n "Type the name to confirm: "
   local confirm
   read confirm
@@ -1244,10 +1330,7 @@ EOF
     return 1
   fi
 
-  # Kill tmux session if one exists for this worktree
-  local session_guess
-  session_guess=$(_w_session_name "$repo" "$branch")
-  tmux kill-session -t "=$session_guess" 2>/dev/null
+  tmux kill-session -t "=$session_name" 2>/dev/null
 
   # Leave the worktree first if we are in it (or below it).
   [[ "${PWD:A}" == "$dest" || "${PWD:A}" == "$dest"/* ]] && cd "$repo"
@@ -1259,26 +1342,29 @@ EOF
 }
 
 _w_cd() {
-  local wtdir="$1" branch="$2"
+  local repo="$1" branch="$2"
 
   if [[ "$branch" == "--help" || "$branch" == "-h" ]]; then
     cat <<'EOF'
 Usage: w cd <branch>
 
-Change directory into an existing worktree.
+Change directory into an existing worktree. Only a branch name is accepted,
+not a directory name.
 EOF
     return 0
   fi
 
   [[ -z "$branch" ]] && { echo "usage: w cd <branch> (see w cd --help)"; return 1; }
 
-  local dest="$wtdir/$branch"
-  if [[ -d "$dest" ]]; then
-    cd "$dest"
-  else
-    echo "No worktree at $dest"
-    return 1
-  fi
+  # The worktree git has the branch checked out in, wherever it is.
+  local dest rc=0
+  dest=$(_w_switch_target "$repo" "$branch") || rc=$?
+  case $rc in
+    0|2) cd "$dest" ;;
+    1) echo "No worktree has branch '$branch' checked out (see: worktree ls)"
+       return 1 ;;
+    *) return 1 ;;
+  esac
 }
 
 _w_ls() {

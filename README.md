@@ -128,6 +128,8 @@ worktree help                   show help
 
 Every subcommand supports `--help` for detailed usage.
 
+A worktree is found through `git worktree list`, by the branch it has checked out. One whose HEAD is detached (during a rebase or bisect, say) is not listed under its branch, so `w <branch>`, `w cd` and `w add` do not switch to it until the branch is checked out again. A branch checked out in the main working tree is found the same way, so `w <branch>`, `w cd` and `w add` switch to the main working tree rather than a sibling directory.
+
 ## Quick start
 
 ```sh
@@ -225,6 +227,8 @@ The `branches` field accepts comma-separated glob patterns. First matching profi
 `worktree dev` creates a tmux session with a `shell` window plus whatever windows are defined in the matched profile. If a session already exists, it reattaches.
 
 The session is named `<repo>-<branch>` (`/` becomes `-`) unless the profile sets `session`. tmux does not keep `.` and `:` in a session name, so worktree writes them as `_` (`fix/v1.2` in `my.repo` gives `my_repo-fix-v1_2`); `\`, `$`, control characters and non-ASCII bytes also become `_`, and then a checksum of the original name is appended so different names stay different sessions (`tmux ls` shows the result). `w rm <branch>` and `w dev <branch>` act on the worktree git has that branch checked out in, and only if it is under `../<repo>-worktrees/`.
+
+A profile's `session` override is one fixed name for every branch the profile matches, so those branches share one tmux session, and `w rm` of any of them kills that whole session, including windows open on the other worktrees.
 
 ```sh
 w fe/my-feature     # create worktree, run setup
