@@ -27,7 +27,7 @@ Without automation, a human or agent has to remember and repeat this for every b
 
 ### How `.worktree.toml` scaffolds each worktree
 
-Drop a `.worktree.toml` in the repo root. When any process runs `w add <branch>` or `w <branch>`, the matching profile's `setup` commands run automatically in the new worktree directory. The worktree is ready to use immediately, without any manual follow-up.
+Drop a `.worktree.toml` in the repo root. When any process runs `w add <branch>` or `w <branch>`, the matching profile's `setup` commands run in the new worktree directory, but only when `WORKTREE_ALLOW_REPO_COMMANDS=1` is set (otherwise they are listed and skipped, since the file comes from the repository). With the opt-in the worktree is ready to use immediately, without any manual follow-up.
 
 ```toml
 base_branch = "main"
