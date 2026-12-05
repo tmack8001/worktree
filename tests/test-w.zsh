@@ -626,6 +626,46 @@ TOML
   )
 }
 
+test_dev_tmux_dir_escaped() {
+  echo "── w dev: -c directories tmux would expand or split ──"
+  # tmux expands formats (#S, #{...}, ##) in -c and takes an argument ending in
+  # ; as a command separator, so w dev must pass new-session and new-window
+  # the escaped directory (_w_tmux_dir), not the raw worktree path.
+  local repo wts
+  repo=$(setup_repo "dev-dir")
+  wts="$TEST_ROOT/dev-dir-worktrees"
+  cat > "$repo/.worktree.toml" <<'TOML'
+[profile.default]
+branches = "*"
+
+[[profile.default.windows]]
+name = "server"
+TOML
+  local bin="$TEST_ROOT/dev-dir-bin"
+  _zt_fake_tmux "$bin"
+  (
+    cd "$repo"
+    w add 'issue#S;' >/dev/null 2>&1
+    assert_dir_exists "worktree for a # and ; branch exists" "$wts/issue#S;"
+    cd "$wts/issue#S;"
+    local output rc session want
+    output=$(PATH="$bin:$PATH" w dev 2>&1); rc=$?
+    assert_exit_code "dev in a # and ; worktree succeeds" "0" "$rc"
+    session="dev-dir-issue_S_-930425293"
+    want="${wts:P}/issue##S;/"
+    if grep -qxF -- "new-session -d -s $session -c $want -n shell" "$bin/tmux.log"; then
+      pass "new-session gets the escaped -c directory"
+    else
+      fail "new-session -c is not the escaped directory (want $want): $(grep new-session "$bin/tmux.log")"
+    fi
+    if grep -qxF -- "new-window -t =$session: -n server -c $want" "$bin/tmux.log"; then
+      pass "new-window gets the escaped -c directory"
+    else
+      fail "new-window -c is not the escaped directory (want $want): $(grep new-window "$bin/tmux.log")"
+    fi
+  )
+}
+
 test_help() {
   echo "── w help ──"
   local output
@@ -1799,6 +1839,11 @@ test_tmux_names() {
   assert_eq "non-ASCII session name is stable" "$a" "$(_w_session_name /x/repo 日本語)"
   assert_eq "names differing only in . and : need no checksum" "repo-a_b" "$(_w_session_name /x/repo a.b)"
   assert_eq "_w_tmux_name keeps a plain name" "plain-name_09 ok" "$(_w_tmux_name 'plain-name_09 ok')"
+  assert_eq "_w_tmux_name maps # (a tmux format) and ; (a command separator) to _ (cksum kept)" "issue_S_-33113148" \
+    "$(_w_tmux_name 'issue#S;')"
+  assert_eq "_w_tmux_name maps every # and ;" "a_b_{session_id}c__-2271718839" "$(_w_tmux_name 'a;b#{session_id}c##')"
+  assert_eq "_w_tmux_dir doubles # and ends a trailing ; with /" "/x/issue##S;/" "$(_w_tmux_dir '/x/issue#S;')"
+  assert_eq "_w_tmux_dir keeps a plain dir" "/x/plain dir;x" "$(_w_tmux_dir '/x/plain dir;x')"
   assert_eq "_w_session_name default" "my_repo-fix-v1_2" "$(_w_session_name /x/my.repo fix/v1.2)"
   assert_eq "_w_session_name override made tmux-safe" "my_session_1" \
     "$(_w_session_name /x/repo b 'my.session:1')"
@@ -1989,6 +2034,7 @@ test_dep_dirs_toml
 test_setup_skipped_by_default
 test_dev_commands_gated
 test_dev_guess_from_worktree
+test_dev_tmux_dir_escaped
 test_branch_arg_from_git
 test_tmux_exact_match
 test_tmux_names
