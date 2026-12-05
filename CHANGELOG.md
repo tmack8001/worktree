@@ -6,6 +6,15 @@ its tag.
 
 ## [Unreleased]
 
+### Changed
+
+- GitHub Actions moved to their latest releases, pinned by full commit SHA: `actions/checkout` v7.0.1,
+  `actions/upload-artifact` v7.0.2, `actions/download-artifact` v8.0.2, `actions/attest-build-provenance` v4.2.2
+  (each SHA checked against the upstream tag on 2026-12-05; every input the workflows use still exists in the action).
+  The three JavaScript actions run on Node 24 (end of life 2028-04-30). The `ci.yml` jobs ran green on
+  `actions/checkout` v7.0.1 on 2026-12-05; the `release.yml` actions (`upload-artifact` v7.0.2, `download-artifact`
+  v8.0.2, `attest-build-provenance` v4.2.2) only run on a release dispatch from `main` and have not run yet.
+
 ### Added
 
 - README "Supported environments": POSIX sh and bash 3.2+ (the macOS system bash) for `w.sh`, zsh 5.x for
