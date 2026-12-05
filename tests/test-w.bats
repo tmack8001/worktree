@@ -53,6 +53,9 @@ setup() {
 }
 
 teardown() {
+  # Stop whatever a test left running in the background (also when it failed
+  # half-way): an orphan holding one of bats' fds keeps bats waiting forever.
+  _bg_stop
   # Stop the private tmux server, if a test started one: a detached server
   # inherits bats' output pipe and would keep bats waiting forever.
   if [ -n "$REAL_TMUX" ]; then
@@ -1332,6 +1335,73 @@ _gh_setup() {
 
 # ── _w_load_config temp dirs ───────────────────────────────────────
 
+# ── Background processes ─────────────────────────────────────────
+#
+# A test that kills a running worktree leaves its subshells behind: killing a
+# shell does not kill the subshells and commands it started (there is no job
+# control, so no process group of their own to signal). Such an orphan keeps
+# running after the test, holds whatever fds it inherited and, if one of them
+# is bats' output, keeps bats (and make, and a CI job) from ever finishing.
+#
+# _bg_start CMD...: run CMD in the background with stdin, stdout and stderr on
+# /dev/null and every other fd up to 9 closed (bats' fd 3 and the files and
+# pipes it keeps on 4-9), and record its pid in BG_PID and for teardown.
+# _bg_tree PID: PID and all its descendants (ps -A -o pid= -o ppid=, POSIX).
+# _bg_stop [PID...]: TERM the given pids (default: every tree _bg_start began,
+# as seen now), wait for them to exit (zombies count as gone), KILL what is
+# left after ~10s, and reap the direct children. Ends with none of them alive.
+
+_BG_PIDS=""
+
+_bg_start() {
+  "$@" </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
+  BG_PID=$!
+  _BG_PIDS="$_BG_PIDS $BG_PID"
+}
+
+_bg_tree() {
+  ps -A -o pid= -o ppid= | awk -v root="$1" '
+    { kids[$2] = kids[$2] " " $1 }
+    END {
+      todo = root; out = ""
+      while (todo != "") {
+        n = split(todo, a, " "); todo = ""
+        for (i = 1; i <= n; i++) { out = out " " a[i]; todo = todo " " kids[a[i]] }
+        sub(/^ +/, "", todo)
+      }
+      print out
+    }'
+}
+
+_bg_stop() {
+  local pids="$*" p alive n=0
+  if [ -z "$pids" ]; then
+    for p in $_BG_PIDS; do pids="$pids $(_bg_tree "$p")"; done
+  fi
+  # shellcheck disable=SC2086  # split on purpose: pids is a space-separated list
+  [ -z "${pids// /}" ] || kill -TERM $pids 2>/dev/null || true
+  while :; do
+    alive=""
+    for p in $pids; do
+      case "$(ps -o stat= -p "$p" 2>/dev/null)" in
+        ""|Z*) ;;                    # gone, or a zombie waiting to be reaped
+        *) alive="$alive $p" ;;
+      esac
+    done
+    [ -z "$alive" ] && break
+    if [ "$n" -ge 100 ]; then
+      # shellcheck disable=SC2086  # split on purpose: alive is a space-separated list
+      kill -KILL $alive 2>/dev/null || true
+      sleep 0.1
+      break
+    fi
+    sleep 0.1; n=$((n + 1))
+  done
+  for p in $_BG_PIDS; do wait "$p" 2>/dev/null || true; done
+  _BG_PIDS=""
+  return 0
+}
+
 # Point TMPDIR at a private, empty dir so w-cfg.* dirs can be counted.
 _private_tmpdir() {
   mkdir -p "$TEST_DIR/tmp"
@@ -1346,7 +1416,7 @@ _cfg_dir_count() {
   _private_tmpdir
   _w_load_config "$TEST_DIR/nope.toml" anything || true
   [ "$(_cfg_dir_count)" = "0" ]
-  [ -z "$W_CFG_DIR" ]
+  [ -z "$W_CFG_PROFILE" ]
 }
 
 @test "w-cfg: _w_load_config leaves no temp dir when no profile matches" {
@@ -1356,18 +1426,45 @@ _cfg_dir_count() {
   _w_load_config "$TEST_DIR/test.toml" be/x || rc=$?
   [ "$rc" -eq 1 ]
   [ "$(_cfg_dir_count)" = "0" ]
-  [ -z "$W_CFG_DIR" ]
+  [ -z "$W_CFG_PROFILE" ]
 }
 
-@test "w-cfg: _w_cfg_cleanup removes the dir of a successful load" {
+@test "w-cfg: a successful _w_load_config creates no temp dir or file" {
   _private_tmpdir
-  printf '[profile.default]\nbranches = "*"\n' > "$TEST_DIR/test.toml"
+  printf '[profile.default]\nbranches = "*"\n\n[[profile.default.windows]]\nname = "a"\n' > "$TEST_DIR/test.toml"
   _w_load_config "$TEST_DIR/test.toml" anything
-  [ "$(_cfg_dir_count)" = "1" ]
-  [ "$(head -1 "$W_CFG_DIR/profile")" = "default" ]
-  _w_cfg_cleanup
+  [ "$W_CFG_PROFILE" = "default" ]
+  [ "$W_CFG_WIN_COUNT" = "1" ]
   [ "$(_cfg_dir_count)" = "0" ]
-  [ -z "$W_CFG_DIR" ]
+  [ -z "$(ls -A "$TMPDIR")" ]
+}
+
+@test "w-cfg: _w_load_config killed mid-parse leaves no temp dir" {
+  _private_tmpdir
+  # big enough that parsing is still far from done when the kill lands
+  { printf '[profile.default]\nbranches = "*"\n'
+    awk 'BEGIN { for (i = 0; i < 50000; i++) print "k" i " = \"v\"" }'
+  } > "$TEST_DIR/big.toml"
+  # The parser announces that it has started (its first _w_trim call touches
+  # a marker); the test waits for that, not for a fixed time, so it kills the
+  # shell mid-parse on a fast machine as well as a slow one.
+  _bg_start sh -c '. "$1"; mark="$3"
+    _w_trim() {
+      [ -e "$mark" ] || : > "$mark"
+      set -- "${1#"${1%%[! 	]*}"}"
+      printf "%s" "${1%"${1##*[! 	]}"}"
+    }
+    _w_load_config "$2" anything' sh "$REPO_ROOT/w.sh" "$TEST_DIR/big.toml" "$TEST_DIR/parsing"
+  local pid=$BG_PID tree n=0
+  while [ ! -e "$TEST_DIR/parsing" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  [ -e "$TEST_DIR/parsing" ]
+  kill -0 "$pid"                  # 50000 lines to go: the kill lands mid-parse
+  tree=$(_bg_tree "$pid")
+  kill -TERM "$pid"
+  wait "$pid" || true
+  _bg_stop $tree                  # and whatever the killed shell left running
+  [ "$(_cfg_dir_count)" = "0" ]
+  [ -z "$(ls -A "$TMPDIR")" ]
 }
 
 @test "w-cfg: w add, w dev and their error paths leave no temp dirs" {
@@ -1410,7 +1507,7 @@ _cfg_dir_count() {
   worktree add cfg-missing >/dev/null 2>&1
   [ -d "$WTS/cfg-missing" ]
   [ "$(_cfg_dir_count)" = "0" ]
-  [ -z "${W_CFG_DIR:-}" ]
+  [ -z "${W_CFG_PROFILE:-}" ]
 }
 
 # ── TOML config parser ─────────────────────────────────────────────
@@ -1430,8 +1527,8 @@ branches = "*"
 run = "echo default"
 TOML
   _w_load_config "$TEST_DIR/test.toml" "fe/my-feature"
-  profile=$(head -1 "$W_CFG_DIR/profile")
-  setup=$(head -1 "$W_CFG_DIR/setup_cmds")
+  profile=$W_CFG_PROFILE
+  setup=$(_w_cfg_nth "$W_CFG_SETUP" 1)
   [ "$profile" = "frontend" ]
   [ "$setup" = "echo fe" ]
 }
@@ -1451,8 +1548,8 @@ branches = "*"
 run = "echo default"
 TOML
   _w_load_config "$TEST_DIR/test.toml" "random-branch"
-  profile=$(head -1 "$W_CFG_DIR/profile")
-  setup=$(head -1 "$W_CFG_DIR/setup_cmds")
+  profile=$W_CFG_PROFILE
+  setup=$(_w_cfg_nth "$W_CFG_SETUP" 1)
   [ "$profile" = "default" ]
   [ "$setup" = "echo default" ]
 }
@@ -1472,7 +1569,7 @@ branches = "fe/*"
 run = "echo broad"
 TOML
   _w_load_config "$TEST_DIR/test.toml" "fe/auth-fix"
-  profile=$(head -1 "$W_CFG_DIR/profile")
+  profile=$W_CFG_PROFILE
   [ "$profile" = "specific" ]
 }
 
@@ -1505,8 +1602,8 @@ branches = "*"
 run = "echo hello"
 TOML
   _w_load_config "$TEST_DIR/test.toml" "anything"
-  profile=$(head -1 "$W_CFG_DIR/profile")
-  setup=$(head -1 "$W_CFG_DIR/setup_cmds")
+  profile=$W_CFG_PROFILE
+  setup=$(_w_cfg_nth "$W_CFG_SETUP" 1)
   [ "$profile" = "default" ]
   [ "$setup" = "echo hello" ]
 }
@@ -1626,6 +1723,66 @@ TOML
   [ -d "$WTS/toml-e2e/extra_pkgs" ]       # profile extends
 }
 
+@test "_w_load_config: windows between other tables keep their own fields" {
+  cat > "$TEST_DIR/test.toml" <<'TOML'
+[profile.other]
+branches = "x/*"
+
+[[profile.other.windows]]
+name = "not-mine"
+
+[profile.default]
+branches = "*"
+session = "first"
+session = "second"
+
+[[profile.default.windows]]
+name = "one"
+run = "echo 1"
+
+[[profile.default.pre]]
+run = "echo pre"
+
+[[profile.default.windows]]
+dir = "sub"
+
+[[profile.other.windows]]
+name = "not-mine-either"
+
+[[profile.default.windows]]
+name = "three"
+TOML
+  _w_load_config "$TEST_DIR/test.toml" "anything"
+  [ "$W_CFG_PROFILE" = "default" ]
+  [ "$(_w_cfg_get session)" = "first" ]
+  [ -z "$(_w_cfg_get nope)" ]
+  [ "$W_CFG_WIN_COUNT" = "3" ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_NAMES" 1)" = "one" ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_CMDS" 1)" = "echo 1" ]
+  [ -z "$(_w_cfg_nth "$W_CFG_WIN_NAMES" 2)" ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_DIRS" 2)" = "sub" ]
+  [ -z "$(_w_cfg_nth "$W_CFG_WIN_CMDS" 2)" ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_NAMES" 3)" = "three" ]
+  [ "$W_CFG_PRE" = "echo pre
+" ]
+}
+
+@test "_w_load_config: window name, dir and run keep backslashes verbatim" {
+  cat > "$TEST_DIR/test.toml" <<'TOML'
+[profile.default]
+branches = "*"
+
+[[profile.default.windows]]
+name = "a\tb\\c"
+dir = "d\ne"
+run = "printf %s a\tb\\c"
+TOML
+  _w_load_config "$TEST_DIR/test.toml" anything
+  [ "$(_w_cfg_nth "$W_CFG_WIN_NAMES" 1)" = 'a\tb\\c' ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_DIRS" 1)" = 'd\ne' ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_CMDS" 1)" = 'printf %s a\tb\\c' ]
+}
+
 @test "_w_load_config: parses session override and window fields" {
   cat > "$TEST_DIR/test.toml" <<'TOML'
 [profile.frontend]
@@ -1643,9 +1800,9 @@ run = "make run-fe"
 TOML
   _w_load_config "$TEST_DIR/test.toml" "fe/thing"
   session=$(_w_cfg_get session)
-  win1=$(sed -n '1p' "$W_CFG_DIR/window_names")
-  win1_dir=$(sed -n '1p' "$W_CFG_DIR/window_dirs")
-  win2=$(sed -n '2p' "$W_CFG_DIR/window_names")
+  win1=$(_w_cfg_nth "$W_CFG_WIN_NAMES" 1)
+  win1_dir=$(_w_cfg_nth "$W_CFG_WIN_DIRS" 1)
+  win2=$(_w_cfg_nth "$W_CFG_WIN_NAMES" 2)
   [ "$session" = "my-session" ]
   [ "$win1" = "proxy" ]
   [ "$win1_dir" = "src/tsx" ]
