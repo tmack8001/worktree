@@ -60,6 +60,8 @@ its tag.
   pane (`echo A1""MARK`) or its output (`A1MARK`), so a command in the wrong window still fails it, and on failure
   it prints every window's id, name and pane text, `tmux -V`, `uname -a` and `/bin/sh`. `w.sh` and `w.zsh` were
   not at fault: the failing run's diagnostics showed each command in its own window.
+- CI jobs and long steps have timeouts: `test` 40 min (step 25), `shells` and `shells-macos` 60 min
+  (`make shells` step 40, zsh suite step 10), `tmux` 30 min (step 15).
 - `w.sh`: `worktree` no longer leaves a `w-cd.*` file in `$TMPDIR` when it is killed mid-run. The file that
   carries the directory to `cd` into out of the command's subshell is now opened (to write on fd 9, to read back
   on fd 8) and removed before the command starts, so it has no name while the command runs; no trap is set in the caller and
