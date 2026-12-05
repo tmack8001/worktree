@@ -97,6 +97,82 @@ _w_worktree_branch() (
   esac
 )
 
+# Print directory $1 as a physical path (symlinks resolved); fail if it is not
+# a directory. A user's `cd` wrapper or CDPATH must not add output to the path.
+_w_physdir() (
+  unset -f cd 2>/dev/null
+  CDPATH=''
+  cd -- "$1" >/dev/null 2>&1 && pwd -P
+)
+
+# Print the worktree that has branch $2 checked out, as git records it in
+# `git worktree list --porcelain` for repo $1 (never a path built from the
+# branch name: a worktree's directory need not match its branch). The path is
+# checked to be a worktree of the same repository with that branch checked
+# out, and printed physical (symlinks resolved). $3 is the worktrees dir: a
+# worktree outside it is not ours to touch (same rule as the no-branch form).
+# Fails with 1 when no worktree has the branch, with 2 (printing its path)
+# when only the main working tree has it, and with 3 (printing its path) when
+# the worktree is not under $3.
+_w_branch_worktree_path() (
+  repo="$1" branch="$2" wtdir="${3:-}" wt='' rc=0 top='' common='' phys='' base=''
+  wt=$(git -C "$repo" worktree list --porcelain 2>/dev/null | W_REF="refs/heads/$branch" awk '
+    /^worktree / { wt = substr($0, 10); n++; next }
+    $0 == "branch " ENVIRON["W_REF"] { print wt; rc = (n == 1) ? 2 : 0; found = 1; exit }
+    END { if (!found) exit 1; exit rc }') || rc=$?
+  [ "$rc" -eq 0 ] || { printf '%s' "$wt"; return "$rc"; }
+  [ -n "$wt" ] && [ -d "$wt" ] || return 1
+  top=$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null) || return 1
+  phys=$(_w_physdir "$wt") || return 1
+  [ "$(_w_physdir "$top")" = "$phys" ] || return 1
+  [ "$(_w_worktree_branch "$wt")" = "$branch" ] || return 1
+  common=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  [ "$(_w_physdir "$common")" = "$(_w_physdir "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)")" ] || return 1
+  printf '%s' "$phys"
+  if [ -n "$wtdir" ]; then
+    base=$(_w_physdir "$wtdir") || return 3
+    case "$phys" in
+      "$base"/?*) ;;
+      *) return 3 ;;
+    esac
+  fi
+  return 0
+)
+
+# ── tmux session names ─────────────────────────────────────────────
+#
+# tmux does not store a session name as given: it replaces '.' and ':' with
+# '_' and escapes '\', '$' and control characters (and, outside a UTF-8
+# locale, replaces non-ASCII characters). A target like `=repo-v1.2` then names
+# no session (worse, `.` and `:` split a target into window and pane), so the
+# name used for new-session and every later target must be one tmux stores
+# unchanged. _w_tmux_name makes it one: '.' and ':' become '_' as tmux does,
+# and so does every other byte that is not printable ASCII or is '\' or '$'.
+# That last mapping merges names tmux keeps apart (two branches of three CJK
+# characters would both become `_________`), and a merged name would attach or
+# kill the other branch's session. So when such a byte was replaced, the
+# cksum of the original name is appended: distinct names stay distinct.
+
+_w_tmux_name() (
+  name='' plain=''
+  name=$(printf '%s' "$1" | LC_ALL=C tr -c '\040-\043\045-\055\057-\071\073-\133\135-\176' '_')
+  plain=$(printf '%s' "$1" | LC_ALL=C tr '.:' '__')
+  if [ "$name" != "$plain" ]; then
+    name="$name-$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+  fi
+  printf '%s' "$name"
+)
+
+# The tmux session for a worktree: the profile's `session` override if given,
+# else <repo basename>-<branch with / as ->, made tmux-safe.
+_w_session_name() (
+  repo="$1" branch="$2" override="${3:-}"
+  if [ -z "$override" ]; then
+    override="$(basename "$repo")-$(printf '%s' "$branch" | tr '/' '-')"
+  fi
+  _w_tmux_name "$override"
+)
+
 # ── GitHub URL resolution ──────────────────────────────────────────
 
 # Detect if a string is a GitHub branch tree URL and extract the branch name.
@@ -647,13 +723,8 @@ _w_dev() (
     return 1
   }
 
-  session_override=''
-  session_override=$(_w_cfg_get session)
-  repo_base=''
-  repo_base=$(basename "$repo")
-  branch_safe=''
-  branch_safe=$(printf '%s' "$branch" | tr '/' '-')
-  session_name="${session_override:-${repo_base}-${branch_safe}}"
+  session_name=''
+  session_name=$(_w_session_name "$repo" "$branch" "$(_w_cfg_get session)")
 
   if tmux has-session -t "=$session_name" 2>/dev/null; then
     _w_cfg_cleanup
@@ -1021,6 +1092,8 @@ Usage: w dev [<branch>]
 Launch a tmux dev session defined by .worktree.toml in the repo root.
 
   - If no <branch> is given and you're inside a worktree, uses that one.
+  - With a <branch>, the worktree git has it checked out in is used, but only
+    if it is under <repo>-worktrees/.
   - The branch name is matched against profile `branches` globs.
   - First matching profile wins; falls back to [profile.default].
   - pre and window `run` commands execute only when
@@ -1046,11 +1119,21 @@ EOF
       return 1
     }
     branch=$(_w_worktree_branch "$dest") || {
-      echo "HEAD is detached in $dest (no branch). Specify a branch: worktree dev <branch>"
+      echo "HEAD is detached in $dest (no branch). Check out a branch there first (git switch <branch>)"
       return 1
     }
   else
-    dest="$wtdir/$branch"
+    # The worktree git has this branch checked out in, wherever it is.
+    dest=$(_w_branch_worktree_path "$repo" "$branch" "$wtdir")
+    case $? in
+      0) ;;
+      2) echo "Branch '$branch' is checked out in the main working tree ($dest), not in a worktree"
+         return 1 ;;
+      3) echo "Branch '$branch' is checked out in $dest, outside $wtdir; worktree only handles worktrees under $wtdir"
+         return 1 ;;
+      *) echo "No worktree has branch '$branch' checked out (see: worktree ls)"
+         return 1 ;;
+    esac
   fi
   if [ ! -d "$dest" ]; then
     echo "No worktree at $dest"
@@ -1071,6 +1154,8 @@ Usage: w rm [<branch>]
 Remove a worktree and delete the branch.
 
   - If no <branch> is given and you're inside a worktree, uses that one.
+  - With a <branch>, the worktree git has it checked out in is used, but only
+    if it is under <repo>-worktrees/ (other worktrees are left alone).
   - You'll be asked to type the branch name to confirm.
   - Both the worktree and the local branch are deleted.
 EOF
@@ -1086,11 +1171,21 @@ EOF
       return 1
     }
     branch=$(_w_worktree_branch "$dest") || {
-      echo "HEAD is detached in $dest (no branch). Specify a branch: worktree rm <branch>"
+      echo "HEAD is detached in $dest (no branch), so it has no branch to remove. Remove the directory with: git worktree remove '$dest'"
       return 1
     }
   else
-    dest="$wtdir/$branch"
+    # The worktree git has this branch checked out in, wherever it is.
+    dest=$(_w_branch_worktree_path "$repo" "$branch" "$wtdir")
+    case $? in
+      0) ;;
+      2) echo "Branch '$branch' is checked out in the main working tree ($dest), not in a worktree"
+         return 1 ;;
+      3) echo "Branch '$branch' is checked out in $dest, outside $wtdir; worktree only handles worktrees under $wtdir"
+         return 1 ;;
+      *) echo "No worktree has branch '$branch' checked out (see: worktree ls)"
+         return 1 ;;
+    esac
   fi
   if [ ! -d "$dest" ]; then
     echo "No worktree at $dest"
@@ -1106,10 +1201,8 @@ EOF
     return 1
   fi
 
-  repo_base='' branch_safe='' session_guess=''
-  repo_base=$(basename "$repo")
-  branch_safe=$(printf '%s' "$branch" | tr '/' '-')
-  session_guess="${repo_base}-${branch_safe}"
+  session_guess=''
+  session_guess=$(_w_session_name "$repo" "$branch")
   tmux kill-session -t "=$session_guess" 2>/dev/null
 
   # Leave the worktree first if we are in it (or below it).

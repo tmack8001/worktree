@@ -430,6 +430,9 @@ test_rm_guess_from_worktree() {
     output=$(echo "feature" | w rm 2>&1); rc=$?
     assert_exit_code "rm with detached HEAD fails" "1" "$rc"
     assert_contains "rm with detached HEAD says so" "$output" "HEAD is detached"
+    assert_contains "rm with detached HEAD points at git worktree remove" "$output" "git worktree remove '$wts/feature/detached'"
+    [[ "$output" != *"Specify a branch"* ]] && pass "rm with detached HEAD does not send you to a branch" \
+      || fail "rm with detached HEAD says Specify a branch"
     [[ "$output" != *"Type the name"* ]] && pass "rm with detached HEAD does not prompt" \
       || fail "rm with detached HEAD guessed a branch and prompted"
     assert_dir_exists "detached worktree kept" "$wts/feature/detached"
@@ -475,6 +478,112 @@ test_rm_leaves_worktree_only_when_inside() {
     assert_dir_not_exists "rm foo removes foo" "$wts/foo"
     assert_dir_exists "rm foo keeps the foo-bar worktree" "$wts/foo-bar"
     assert_eq "rm foo keeps the cwd in the foo-bar worktree" "$resolved_sibling" "$(pwd -P)"
+  )
+}
+
+# An explicit branch is looked up in `git worktree list`, never mapped to
+# <worktrees>/<branch>.
+test_branch_arg_from_git() {
+  echo "── w rm / w dev <branch>: worktree path from git ──"
+  local repo
+  repo=$(setup_repo "barg")
+  local wts="$TEST_ROOT/barg-worktrees"
+
+  (
+    cd "$repo"
+    git -C "$repo" worktree add -q -b feature/deep "$wts/flat-dir"
+    local output rc
+    output=$(echo "feature/deep" | w rm feature/deep 2>&1); rc=$?
+    assert_exit_code "rm <slash branch> in a differently named dir succeeds" "0" "$rc"
+    assert_dir_not_exists "rm removed the dir git has the branch in" "$wts/flat-dir"
+    git -C "$repo" show-ref --verify --quiet refs/heads/feature/deep \
+      && fail "rm deleted feature/deep" || pass "rm deleted feature/deep"
+
+    # $wts/foo holds branch bar; branch foo lives in $wts/other
+    git -C "$repo" worktree add -q -b bar "$wts/foo"
+    git -C "$repo" worktree add -q -b foo "$wts/other"
+    output=$(echo "foo" | w rm foo 2>&1); rc=$?
+    assert_exit_code "rm foo succeeds" "0" "$rc"
+    assert_eq "rm foo leaves the dir named foo (branch bar)" "refs/heads/bar" \
+      "$(git -C "$wts/foo" symbolic-ref HEAD 2>/dev/null)"
+    assert_dir_not_exists "rm foo removes the worktree git has foo in" "$wts/other"
+
+    git -C "$repo" branch lonely
+    mkdir -p "$wts/lonely"
+    output=$(echo "lonely" | w rm lonely 2>&1); rc=$?
+    assert_exit_code "rm of a branch with no worktree fails" "1" "$rc"
+    assert_contains "rm says the branch has no worktree" "$output" "No worktree has branch 'lonely' checked out"
+    [[ "$output" != *"Type the name"* ]] && pass "rm of a branch with no worktree does not prompt" \
+      || fail "rm of a branch with no worktree prompted"
+    assert_dir_exists "rm of a branch with no worktree keeps the dir" "$wts/lonely"
+
+    output=$(echo "main" | w rm main 2>&1); rc=$?
+    assert_exit_code "rm of the main working tree's branch fails" "1" "$rc"
+    assert_contains "rm names the main working tree" "$output" "checked out in the main working tree ($repo)"
+    git -C "$repo" show-ref --verify --quiet refs/heads/main \
+      && pass "rm keeps main" || fail "rm deleted main"
+  )
+
+  # a worktree outside <repo>-worktrees is refused, as the no-branch form does
+  (
+    cd "$repo"
+    git -C "$repo" worktree add -q -b elsewhere "$TEST_ROOT/barg-scratch"
+    git -C "$repo" worktree add -q -b sib "$wts-extra/sib"
+    local output rc
+    output=$(echo "elsewhere" | w rm elsewhere 2>&1); rc=$?
+    assert_exit_code "rm of a worktree outside the worktrees dir fails" "1" "$rc"
+    assert_contains "rm says it is outside the worktrees dir" "$output" "outside $wts"
+    [[ "$output" != *"Type the name"* ]] && pass "rm outside the worktrees dir does not prompt" \
+      || fail "rm outside the worktrees dir prompted"
+    assert_dir_exists "rm outside the worktrees dir keeps the worktree" "$TEST_ROOT/barg-scratch"
+    git -C "$repo" show-ref --verify --quiet refs/heads/elsewhere \
+      && pass "rm outside the worktrees dir keeps the branch" || fail "rm deleted the branch of an outside worktree"
+    output=$(echo "sib" | w rm sib 2>&1); rc=$?
+    assert_exit_code "rm of a worktree in a sibling dir sharing the prefix fails" "1" "$rc"
+    assert_dir_exists "rm keeps the sibling-prefix worktree" "$wts-extra/sib"
+  )
+
+  # a chpwd hook that prints (auto-ls) must not end up in the path
+  (
+    cd "$repo"
+    git -C "$repo" worktree add -q -b hooked "$wts/hooked"
+    chpwd() { echo "CHPWD-NOISE"; }
+    local got rc
+    got=$(_w_branch_worktree_path "$repo" hooked "$wts"); rc=$?
+    assert_exit_code "_w_branch_worktree_path succeeds with a chpwd hook" "0" "$rc"
+    assert_eq "a chpwd hook adds nothing to the path" "${wts:P}/hooked" "$got"
+    local output
+    output=$(echo "hooked" | w rm hooked 2>&1); rc=$?
+    assert_exit_code "rm <branch> works with a chpwd hook" "0" "$rc"
+    assert_dir_not_exists "rm <branch> removed the worktree with a chpwd hook" "$wts/hooked"
+  )
+
+  cat > "$repo/.worktree.toml" <<'TOML'
+[profile.default]
+branches = "*"
+TOML
+  local bin="$TEST_ROOT/barg-bin"
+  _zt_fake_tmux "$bin"
+  (
+    cd "$repo"
+    git -C "$repo" worktree add -q -b feature/devdeep "$wts/devflat"
+    local output rc
+    output=$(PATH="$bin:$PATH" w dev feature/devdeep 2>&1); rc=$?
+    assert_exit_code "dev <slash branch> in a differently named dir succeeds" "0" "$rc"
+    if grep -q -- "^new-session -d -s barg-feature-devdeep -c $wts/devflat " "$bin/tmux.log"; then
+      pass "dev starts in the dir git has the branch in"
+    else
+      fail "dev did not start in $wts/devflat"
+    fi
+
+    : > "$bin/tmux.log"
+    git -C "$repo" branch devlonely
+    mkdir -p "$wts/devlonely"
+    output=$(PATH="$bin:$PATH" w dev devlonely 2>&1); rc=$?
+    assert_exit_code "dev of a branch with no worktree fails" "1" "$rc"
+    assert_contains "dev says the branch has no worktree" "$output" "No worktree has branch 'devlonely' checked out"
+    grep -q 'new-session' "$bin/tmux.log" && fail "dev started a session without a worktree" \
+      || pass "dev starts no session without a worktree"
   )
 }
 
@@ -715,6 +824,25 @@ test_load_config_missing_file() {
   _w_load_config "/nonexistent/.worktree.toml" "anything"
   local rc=$?
   assert_eq "returns 1 for missing file" "1" "$rc"
+}
+
+test_load_config_backslashes() {
+  echo "── _w_load_config (backslashes stay verbatim) ──"
+  local repo
+  repo=$(setup_repo "config-backslash")
+  cat > "$repo/.worktree.toml" <<'TOML'
+[profile.default]
+branches = "*"
+
+[[profile.default.windows]]
+name = "a\tb\\c"
+dir = "d\ne"
+run = "printf %s a\tb\\c"
+TOML
+  _w_load_config "$repo/.worktree.toml" "anything"
+  assert_eq "window name keeps backslashes" 'a\tb\\c' "${W_WINDOW_NAMES[1]}"
+  assert_eq "window dir keeps backslashes" 'd\ne' "${W_WINDOW_DIRS[1]}"
+  assert_eq "window run keeps backslashes" 'printf %s a\tb\\c' "${W_WINDOW_CMDS[1]}"
 }
 
 test_load_config_comments_and_whitespace() {
@@ -1651,6 +1779,76 @@ TOML
   "$REAL_TMUX" kill-session -t "=tx-foo-bar" >/dev/null 2>&1
 }
 
+# ── tmux session names tmux would rewrite ─────────────────────────
+#
+# tmux stores a session name with '.' and ':' as '_' (and escapes '\\', '$'
+# and control characters), so worktree must use that stored form everywhere.
+
+test_tmux_names() {
+  echo "── tmux: session names tmux would rewrite ──"
+  assert_eq "_w_tmux_name maps . and : to _" "my_re_po-fix/v1_2" "$(_w_tmux_name 'my.re:po-fix/v1.2')"
+  local n
+  n=$(_w_tmux_name $'a\\b$c\tdé e')
+  [[ "$n" == "a_b_c_d__ e-"[0-9]* ]] && pass "_w_tmux_name maps \\ \$ tab and non-ASCII bytes to _ and adds a checksum" \
+    || fail "_w_tmux_name maps \\ \$ tab and non-ASCII bytes to _ and adds a checksum (got $n)"
+  local a b
+  a=$(_w_session_name /x/repo 日本語)
+  b=$(_w_session_name /x/repo 한국어)
+  [[ "$a" != "$b" && "$a" == "repo-_________-"[0-9]* ]] && pass "different non-ASCII names stay different sessions" \
+    || fail "different non-ASCII names collide or lack a checksum ($a, $b)"
+  assert_eq "non-ASCII session name is stable" "$a" "$(_w_session_name /x/repo 日本語)"
+  assert_eq "names differing only in . and : need no checksum" "repo-a_b" "$(_w_session_name /x/repo a.b)"
+  assert_eq "_w_tmux_name keeps a plain name" "plain-name_09 ok" "$(_w_tmux_name 'plain-name_09 ok')"
+  assert_eq "_w_session_name default" "my_repo-fix-v1_2" "$(_w_session_name /x/my.repo fix/v1.2)"
+  assert_eq "_w_session_name override made tmux-safe" "my_session_1" \
+    "$(_w_session_name /x/repo b 'my.session:1')"
+
+  if [[ -z "$REAL_TMUX" ]]; then
+    echo "  (skipped: tmux not installed)"
+    return 0
+  fi
+
+  local r="$TEST_ROOT/my.re:po" s="my_re_po-fix-v1_2"
+  setup_repo "tn" >/dev/null
+  git clone -q "$TEST_ROOT/tn-bare.git" "$r" 2>/dev/null
+  cat > "$r/.worktree.toml" <<'TOML'
+[profile.default]
+branches = "*"
+
+[[profile.default.windows]]
+name = "server"
+TOML
+  local bin="$TEST_ROOT/tn-bin"
+  _zt_attach_logging_tmux "$bin"
+  (
+    cd "$r"
+    w add fix/v1.2 >/dev/null 2>&1
+    assert_dir_exists "worktree in a repo with . and :" "$r-worktrees/fix/v1.2"
+    cd "$r-worktrees/fix/v1.2"
+    local output rc
+    output=$(PATH="$bin:$PATH" w dev 2>&1); rc=$?
+    assert_exit_code "dev with . and : in the name succeeds" "0" "$rc"
+    assert_contains "dev names the session as tmux stores it" "$output" "Starting dev session: $s "
+    assert_eq "dev attaches the session it created" "$s" "$(<"$bin/attach.log")"
+    assert_eq "dev puts its windows in that session" "shell server " \
+      "$("$REAL_TMUX" list-windows -t "=$s" -F '#W' 2>/dev/null | tr '\n' ' ')"
+
+    : > "$bin/attach.log"
+    output=$(PATH="$bin:$PATH" w dev 2>&1); rc=$?
+    assert_exit_code "second dev succeeds" "0" "$rc"
+    assert_contains "second dev reattaches" "$output" "Reattaching to $s"
+    assert_eq "second dev attaches the same session" "$s" "$(<"$bin/attach.log")"
+    assert_eq "no second session is created" "1" \
+      "$("$REAL_TMUX" list-sessions -F x 2>/dev/null | wc -l | tr -d ' ')"
+
+    cd "$r"
+    echo "fix/v1.2" | w rm fix/v1.2 >/dev/null 2>&1
+    assert_dir_not_exists "rm removed the worktree" "$r-worktrees/fix/v1.2"
+    _zt_tmux_has "$s" && fail "rm left the session $s" || pass "rm kills the session tmux stored"
+  )
+  "$REAL_TMUX" kill-session -t "=$s" >/dev/null 2>&1
+}
+
 # ── gh command override ───────────────────────────────────────────
 
 _zt_fake_gh() {
@@ -1760,6 +1958,7 @@ test_load_config_first_match_wins
 test_load_config_no_match_no_default
 test_load_config_missing_file
 test_load_config_comments_and_whitespace
+test_load_config_backslashes
 test_setup_runs_commands
 test_add_from_worktree_uses_base
 test_not_in_repo
@@ -1790,7 +1989,9 @@ test_dep_dirs_toml
 test_setup_skipped_by_default
 test_dev_commands_gated
 test_dev_guess_from_worktree
+test_branch_arg_from_git
 test_tmux_exact_match
+test_tmux_names
 test_gh_override
 
 # ── Summary ────────────────────────────────────────────────────────
