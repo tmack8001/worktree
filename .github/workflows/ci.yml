@@ -31,8 +31,9 @@ jobs:
 
   test:
     # make test: the bats suites (w.sh, install.sh, build-release.sh) and the zsh suite (w.zsh).
-    # The suites start no real tmux server (tests stub tmux and isolate TMUX_TMPDIR), stdin is /dev/null and
-    # output a pipe, so a hang is a bug; timeout-minutes bounds it anyway.
+    # Most tests stub tmux; the tmux exact-match tests start real servers on a private socket (TMUX_TMPDIR is
+    # isolated) and skip when tmux is missing, so tmux is installed below to make them run. stdin is /dev/null
+    # and output a pipe, so a hang is a bug; timeout-minutes bounds it anyway.
     strategy:
       fail-fast: false
       matrix:
@@ -43,20 +44,22 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Install bats and zsh (ubuntu)
+      - name: Install bats, zsh and tmux (ubuntu)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q bats zsh
-      - name: Install bats and GNU tar (macOS; zsh ships with macOS)
+          sudo apt-get install -y -q bats zsh tmux
+      - name: Install bats, tmux and GNU tar (macOS; zsh ships with macOS)
         if: runner.os == 'macOS'
         run: |
           command -v bats >/dev/null 2>&1 || brew install bats-core
+          command -v tmux >/dev/null 2>&1 || brew install tmux
           command -v gtar >/dev/null 2>&1 || brew install gnu-tar
       - name: Tool versions
         run: |
           bats --version
           zsh --version
+          tmux -V
           git --version
       - name: make test
         timeout-minutes: 15
