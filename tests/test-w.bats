@@ -967,6 +967,7 @@ FAKE
   [[ "$plain" == *"git worktree helper"* ]]
   [[ "$plain" == *"worktree dev"* ]]
   [[ "$plain" == *"worktree clone"* ]]
+  [[ "$plain" == *"worktree sync"* ]]
   [[ "$plain" == *"w, wt"* ]]
 }
 
@@ -1879,4 +1880,247 @@ TOML
   [ "$win1" = "proxy" ]
   [ "$win1_dir" = "src/tsx" ]
   [ "$win2" = "fe" ]
+}
+
+# ── w sync ─────────────────────────────────────────────────────────
+
+# Free `main` in $REPO, give it its own worktree, then push a new commit
+# to the throwaway remote from a second clone so the worktree is one behind.
+# Independent of init.defaultBranch; fails loudly if the remote did not move.
+_sync_fixture() {
+  local before after
+  before=$(git -C "$TEST_DIR/remote.git" rev-parse refs/heads/main)
+  git -C "$REPO" checkout --detach -q
+  mkdir -p "$WTS"
+  git -C "$REPO" worktree add "$WTS/main" main -q
+  git clone -b main "$TEST_DIR/remote.git" "$TEST_DIR/pusher" -q
+  echo "moved" > "$TEST_DIR/pusher/moved.txt"
+  git -C "$TEST_DIR/pusher" add moved.txt
+  git -C "$TEST_DIR/pusher" commit -qm "remote moved"
+  git -C "$TEST_DIR/pusher" push -q origin main
+  after=$(git -C "$TEST_DIR/remote.git" rev-parse refs/heads/main)
+  [ "$before" != "$after" ]
+  [ "$after" = "$(git -C "$TEST_DIR/pusher" rev-parse HEAD)" ]
+}
+
+# Same as the fixture, but the remote is NOT moved: main worktree is current.
+_sync_fixture_unmoved() {
+  git -C "$REPO" checkout --detach -q
+  mkdir -p "$WTS"
+  git -C "$REPO" worktree add "$WTS/main" main -q
+}
+
+@test "w sync: fast-forwards a clean main worktree" {
+  _sync_fixture
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 0 ]
+  [ -f "$WTS/main/moved.txt" ]
+  [ "$(git -C "$WTS/main" rev-parse HEAD)" = "$(git -C "$TEST_DIR/pusher" rev-parse HEAD)" ]
+}
+
+@test "w sync: already current is a no-op success" {
+  _sync_fixture
+  _w_sync "$REPO" "$WTS" >/dev/null
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 0 ]
+}
+
+@test "w sync: dirty main behind origin is refused, never stashed" {
+  _sync_fixture
+  echo "scribble" >> "$WTS/main/README.md"
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 2 ]
+  [ ! -f "$WTS/main/moved.txt" ]
+  grep -q scribble "$WTS/main/README.md"
+  [ -z "$(git -C "$WTS/main" stash list)" ]
+}
+
+@test "w sync: untracked-only dirty main behind origin is refused, file kept" {
+  _sync_fixture
+  echo "scratch" > "$WTS/main/untracked.txt"
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 2 ]
+  [ ! -f "$WTS/main/moved.txt" ]
+  [ -f "$WTS/main/untracked.txt" ]
+  [ -z "$(git -C "$WTS/main" stash list)" ]
+}
+
+# The default branch is checked out in the main repository itself (an ordinary
+# clone): sync must leave that working tree alone, clean or dirty.
+_sync_fixture_main_checkout() {
+  git clone -b main "$TEST_DIR/remote.git" "$TEST_DIR/pusher" -q
+  echo "moved" > "$TEST_DIR/pusher/moved.txt"
+  git -C "$TEST_DIR/pusher" add moved.txt
+  git -C "$TEST_DIR/pusher" commit -qm "remote moved"
+  git -C "$TEST_DIR/pusher" push -q origin main
+  [ "$(git -C "$REPO" symbolic-ref --short HEAD)" = "main" ]
+}
+
+@test "w sync: dirty main checkout (the repo itself) is not touched" {
+  _sync_fixture_main_checkout
+  echo "scribble" >> "$REPO/README.md"
+  echo "scratch" > "$REPO/untracked.txt"
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"fetched only, not updated"* ]]
+  [[ "$output" == *"git -C \"$REPO\" merge --ff-only origin/main"* ]]
+  [ ! -f "$REPO/moved.txt" ]
+  grep -q scribble "$REPO/README.md"
+  [ -f "$REPO/untracked.txt" ]
+  [ -z "$(git -C "$REPO" stash list)" ]
+}
+
+@test "w sync: clean main checkout behind origin is fetched but not fast-forwarded" {
+  _sync_fixture_main_checkout
+  local head_before
+  head_before=$(git -C "$REPO" rev-parse HEAD)
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"fetched only, not updated"* ]]
+  [ ! -f "$REPO/moved.txt" ]
+  [ "$(git -C "$REPO" rev-parse HEAD)" = "$head_before" ]
+  # origin/main did advance, so the printed command would work
+  [ "$(git -C "$REPO" rev-parse origin/main)" = "$(git -C "$TEST_DIR/pusher" rev-parse HEAD)" ]
+}
+
+@test "w sync: default branch in a worktree outside <repo>-worktrees is fetched only" {
+  git -C "$REPO" checkout --detach -q
+  git -C "$REPO" worktree add "$TEST_DIR/elsewhere" main -q
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"checked out outside <repo>-worktrees/"* ]]
+  [[ "$output" != *"in the main repository"* ]]
+}
+
+@test "w sync: recovery hint quotes a worktree path containing a space" {
+  local spaced="$TEST_DIR/sp ace"
+  git -C "$REPO" checkout --detach -q
+  mkdir -p "$spaced"
+  git -C "$REPO" worktree add "$spaced/main" main -q
+  echo local > "$spaced/main/local.txt"
+  git -C "$spaced/main" add local.txt
+  git -C "$spaced/main" commit -qm local
+  run _w_sync "$REPO" "$spaced"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"git -C \"$spaced/main\" branch <branch> && git -C \"$spaced/main\" reset --keep origin/main"* ]]
+}
+
+@test "w sync: dirty but already current is left untouched, no stash" {
+  _sync_fixture_unmoved
+  echo "scribble" >> "$WTS/main/README.md"
+  echo "scratch" > "$WTS/main/untracked.txt"
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 0 ]
+  [ -f "$WTS/main/untracked.txt" ]
+  grep -q scribble "$WTS/main/README.md"
+  [ -z "$(git -C "$WTS/main" stash list)" ]
+}
+
+@test "w sync: main purely ahead of origin is refused and untouched" {
+  _sync_fixture_unmoved
+  echo "local" > "$WTS/main/local.txt"
+  git -C "$WTS/main" add local.txt
+  git -C "$WTS/main" commit -qm "stray local commit"
+  before=$(git -C "$WTS/main" rev-parse HEAD)
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"origin/main"* ]]
+  [ "$(git -C "$WTS/main" rev-parse HEAD)" = "$before" ]
+  [ -f "$WTS/main/local.txt" ]
+}
+
+@test "w sync: main diverged from origin is refused and untouched" {
+  _sync_fixture
+  echo "local" > "$WTS/main/local.txt"
+  git -C "$WTS/main" add local.txt
+  git -C "$WTS/main" commit -qm "stray local commit"
+  before=$(git -C "$WTS/main" rev-parse HEAD)
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 2 ]
+  [ "$(git -C "$WTS/main" rev-parse HEAD)" = "$before" ]
+  [ ! -f "$WTS/main/moved.txt" ]
+}
+
+@test "w sync: ignored file that would be overwritten is preserved" {
+  git -C "$REPO" checkout --detach -q
+  mkdir -p "$WTS"
+  git -C "$REPO" worktree add "$WTS/main" main -q
+  echo "moved.txt" > "$REPO/.git/info/exclude"
+  echo "precious" > "$WTS/main/moved.txt"
+  git clone -b main "$TEST_DIR/remote.git" "$TEST_DIR/pusher" -q
+  echo "moved" > "$TEST_DIR/pusher/moved.txt"
+  git -C "$TEST_DIR/pusher" add moved.txt
+  git -C "$TEST_DIR/pusher" commit -qm "remote moved"
+  git -C "$TEST_DIR/pusher" push -q origin main
+  [ "$(git -C "$TEST_DIR/remote.git" rev-parse refs/heads/main)" = "$(git -C "$TEST_DIR/pusher" rev-parse HEAD)" ]
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 2 ]
+  [ "$(cat "$WTS/main/moved.txt")" = "precious" ]
+}
+
+@test "w sync: main worktree on another branch is not touched" {
+  _sync_fixture
+  git -C "$WTS/main" checkout -b other -q
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 2 ]
+  [ ! -f "$WTS/main/moved.txt" ]
+}
+
+@test "w sync: no default-branch worktree only fetches" {
+  git -C "$REPO" checkout --detach -q
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"fetched only"* ]]
+}
+
+@test "w sync: missing origin/<default> after fetch exits 2" {
+  _sync_fixture_unmoved
+  git -C "$TEST_DIR/remote.git" branch -m main trunk
+  git -C "$TEST_DIR/remote.git" symbolic-ref HEAD refs/heads/trunk
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"does not exist after fetch"* ]]
+}
+
+@test "w sync: fetch failure exits 1" {
+  _sync_fixture
+  git -C "$REPO" remote set-url origin "$TEST_DIR/does-not-exist.git"
+  run _w_sync "$REPO" "$WTS"
+  [ "$status" -eq 1 ]
+  [ ! -f "$WTS/main/moved.txt" ]
+}
+
+@test "w sync: dispatcher reaches _w_sync from the main repo" {
+  git -C "$REPO" checkout --detach -q
+  cd "$REPO"
+  run worktree sync
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"fetched only"* ]]
+}
+
+@test "w sync: dispatcher -h prints usage" {
+  cd "$REPO"
+  run worktree sync -h
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Usage: w sync"* ]]
+}
+
+@test "w sync: -h works outside a repository" {
+  cd "$TEST_DIR"
+  run worktree sync -h
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Usage: w sync"* ]]
+}
+
+@test "w sync: dispatcher outside a repo fails" {
+  cd "$TEST_DIR"
+  run worktree sync
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Not in a git repository"* ]]
+}
+
+@test "w sync: dispatcher rejects extra args" {
+  cd "$REPO"
+  run worktree sync bogus
+  [ "$status" -eq 1 ]
 }
