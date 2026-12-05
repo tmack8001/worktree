@@ -32,11 +32,47 @@ its tag.
   On the GitHub runners, which have no `user.name`/`user.email`, every test that commits failed in setup
   ("Author identity unknown"); with git's default `init.defaultBranch` (master) two clones of the test remote
   had no checkout.
-- The test that kills `_w_load_config` mid-parse no longer leaves processes behind. Killing the shell left the
-  subshells it had started running, holding fds inherited from bats, which keeps bats (and make, and a CI job)
-  from ever finishing. The test now records the process tree before the kill, stops it and waits until it is gone
-  (also in teardown when the test fails), and starts the background command with fds 3 to 9 closed. It waits for
-  the parser to report that it has started instead of sleeping a fixed second.
+- The tests that kill a running `worktree` (or `_w_load_config`) no longer leave processes behind. Killing the
+  shell left its subshells and the setup command's `sleep` loop running; the loop waited for a release file that
+  teardown deleted, so it never ended, and it held fds inherited from bats. The tests now record the process tree
+  before the kill, stop it and wait until it is gone (also in teardown when a test fails), start background
+  commands with fds 3 to 9 closed, and the waiting setup command ends by itself after 120s or once the test
+  directory is gone. This is the likely cause of the macOS CI jobs that printed every result and then hung until
+  their timeout ("Terminate orphan process: sleep", "bash"); not yet verified on macOS.
+- The window-name tmux test (bats and zsh) no longer fails on macOS runners whose hostname happens to contain
+  `A1`, `C2` or `P3`. tmux starts each window's `sh` as a login shell, so macOS `/etc/profile` sources
+  `/etc/bashrc`, whose `PS1` (`\h:\W \u\$ `) shows the runner's random hostname
+  (`sjc20-cw711-...-BA1F55C42D57`); the test looked for the bare tags. It now looks for the line typed into a
+  pane (`echo A1""MARK`) or its output (`A1MARK`), so a command in the wrong window still fails it, and on failure
+  it prints every window's id, name and pane text, `tmux -V`, `uname -a` and `/bin/sh`. `w.sh` and `w.zsh` were
+  not at fault: the failing run's diagnostics showed each command in its own window.
+- `w.sh`: `worktree` no longer leaves a `w-cd.*` file in `$TMPDIR` when it is killed mid-run. The file that
+  carries the directory to `cd` into out of the command's subshell is now opened (to write on fd 9, to read back
+  on fd 8) and removed before the command starts, so it has no name while the command runs; no trap is set in the caller and
+  the caller's traps and fds 8 and 9 are kept. A pipe was not used because it would wait for every process that
+  inherits it (a tmux server started by `w dev`, a detached `git gc`, a background setup command). `w dev`
+  starts tmux with fd 9 closed. `w.zsh` runs in the caller's shell and never used such a file. The file is
+  opened with `>|`, so a shell with `set -C` (noclobber) works; if it still cannot be opened, `worktree` says so
+  and fails instead of running the command with shifted arguments.
+- `w dev` sends each window's `run` command to that window, and selects the `shell` window, by the window id
+  tmux prints when it creates the window (`new-session`/`new-window -P -F '#{window_id}'`, targets `@N`) instead
+  of `=session:name`. A window name containing `.` (a pane separator in a target) got no command, and a name
+  repeating another window's (e.g. a second `shell`) could get the wrong one. Window names are kept as written.
+  Checked with tmux 2.1, 3.4 and 3.8 (`w.sh`, `w.zsh`).
+- `w rm` kills the tmux session named by the matched profile's `session` override, looked up in
+  `.worktree.toml` the same way as `w dev` (one helper, `_w_profile_session_name`). Before, it always killed
+  `<repo>-<branch>`, so it left the session `w dev` had made and could kill an unrelated session that had the
+  default name (`w.sh`, `w.zsh`).
+- `w cd <branch>`, `w <branch>` and `w add <branch>` take an existing branch's worktree from
+  `git worktree list --porcelain` (as `w rm` and `w dev` do) instead of assuming `<worktrees>/<branch>`. Before,
+  `w cd` failed for a worktree in a directory not named after its branch and went into a directory of the
+  branch's name that had another branch (or none) checked out; `w <branch>` and `w add` then tried to create a
+  second checkout, which git refuses, and the main working tree's branch (e.g. `w main` from a worktree) failed
+  in `git worktree add`. Now a branch checked out in a worktree switches there, one checked out in the main
+  working tree switches to it (saying so), and one git lists in a missing or unusable worktree fails with a
+  message naming that path. `w cd` of a branch with no worktree fails with "No worktree has branch '<branch>'
+  checked out". Only a branch with no worktree gets a new one at `<worktrees>/<branch>`, and `w add`/`w <branch>`
+  now refuse to create it when that path already exists (`w.sh`, `w.zsh`).
 - A branch (or `session` override) containing `#` or `;` now gets a tmux session that `w dev` and `w rm` find:
   tmux expands formats such as `#S`, `#{...}` and `##` in a new session's name (2.9a and later; 3.8 also drops a
   trailing `#`) and takes an argument ending in `;` as a command separator, so `w dev` created a new session
