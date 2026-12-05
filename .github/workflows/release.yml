@@ -187,7 +187,7 @@ jobs:
           name: release-dist
           path: publish
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@c4fbc648846ca6f503a13a2281a5e7b98aa57202 # v2.0.1
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             publish/worktree-*.tar.gz
