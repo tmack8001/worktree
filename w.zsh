@@ -64,6 +64,93 @@ _w_short_path() { printf '%s/%s' "${1:h:t}" "${1:t}" }
 # Strip leading and trailing whitespace
 _w_trim() { local s="$1"; s="${s#"${s%%[! 	]*}"}"; s="${s%"${s##*[! 	]}"}"; echo "$s"; }
 
+# Print the top directory of the worktree containing the current directory,
+# if that worktree lives under the worktrees dir $1; fail otherwise.
+_w_current_worktree_path() {
+  local top
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+  [[ "$top" == "$1"/?* ]] || return 1
+  printf '%s' "$top"
+}
+
+# Print the branch checked out in worktree $1, as git records it (so a branch
+# with slashes is kept whole). Fail when HEAD is detached or not a branch.
+_w_worktree_branch() {
+  local ref
+  ref=$(git -C "$1" symbolic-ref -q HEAD 2>/dev/null) || return 1
+  [[ "$ref" == refs/heads/?* ]] || return 1
+  printf '%s' "${ref#refs/heads/}"
+}
+
+# Print the worktree that has branch $2 checked out, as git records it in
+# `git worktree list --porcelain` for repo $1 (never a path built from the
+# branch name: a worktree's directory need not match its branch). The path is
+# checked to be a worktree of the same repository with that branch checked
+# out, and printed physical (symlinks resolved). $3 is the worktrees dir: a
+# worktree outside it is not ours to touch (same rule as the no-branch form).
+# Fails with 1 when no worktree has the branch, with 2 (printing its path)
+# when only the main working tree has it, and with 3 (printing its path) when
+# the worktree is not under $3.
+# Paths are made physical with the :P modifier, not `cd && pwd -P`, so a
+# chpwd hook or cd wrapper cannot add output to them.
+_w_branch_worktree_path() {
+  local repo="$1" branch="$2" wtdir="${3:-}" wt top common phys base rc=0
+  wt=$(git -C "$repo" worktree list --porcelain 2>/dev/null | W_REF="refs/heads/$branch" awk '
+    /^worktree / { wt = substr($0, 10); n++; next }
+    $0 == "branch " ENVIRON["W_REF"] { print wt; rc = (n == 1) ? 2 : 0; found = 1; exit }
+    END { if (!found) exit 1; exit rc }') || rc=$?
+  (( rc == 0 )) || { printf '%s' "$wt"; return $rc; }
+  [[ -n "$wt" && -d "$wt" ]] || return 1
+  top=$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null) || return 1
+  phys=${wt:P}
+  [[ "${top:P}" == "$phys" ]] || return 1
+  [[ "$(_w_worktree_branch "$wt")" == "$branch" ]] || return 1
+  common=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  local repocommon
+  repocommon=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  [[ "${common:P}" == "${repocommon:P}" ]] || return 1
+  printf '%s' "$phys"
+  if [[ -n "$wtdir" ]]; then
+    [[ -d "$wtdir" ]] || return 3
+    base=${wtdir:P}
+    [[ "$phys" == "$base"/?* ]] || return 3
+  fi
+  return 0
+}
+
+# ── tmux session names ─────────────────────────────────────────────
+#
+# tmux does not store a session name as given: it replaces '.' and ':' with
+# '_' and escapes '\', '$' and control characters (and, outside a UTF-8
+# locale, replaces non-ASCII characters). A target like `=repo-v1.2` then names
+# no session (worse, `.` and `:` split a target into window and pane), so the
+# name used for new-session and every later target must be one tmux stores
+# unchanged. _w_tmux_name makes it one: '.' and ':' become '_' as tmux does,
+# and so does every other byte that is not printable ASCII or is '\' or '$'.
+# That last mapping merges names tmux keeps apart (two branches of three CJK
+# characters would both become `_________`), and a merged name would attach or
+# kill the other branch's session. So when such a byte was replaced, the
+# cksum of the original name is appended: distinct names stay distinct.
+# (tr on bytes, as in w.sh, so both variants give the same name.)
+
+_w_tmux_name() {
+  local name plain
+  name=$(printf '%s' "$1" | LC_ALL=C tr -c '\040-\043\045-\055\057-\071\073-\133\135-\176' '_')
+  plain=$(printf '%s' "$1" | LC_ALL=C tr '.:' '__')
+  if [[ "$name" != "$plain" ]]; then
+    name="$name-$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+  fi
+  printf '%s' "$name"
+}
+
+# The tmux session for a worktree: the profile's `session` override if given,
+# else <repo basename>-<branch with / as ->, made tmux-safe.
+_w_session_name() {
+  local repo="$1" branch="$2" name="${3:-}"
+  [[ -n "$name" ]] || name="${repo:t}-${branch//\//-}"
+  _w_tmux_name "$name"
+}
+
 # ── GitHub URL resolution ──────────────────────────────────────────
 
 # Detect if a string is a GitHub branch tree URL and extract the branch name.
@@ -519,11 +606,12 @@ _w_dev() {
     return 1
   }
 
-  local session_name="${W_PROFILE[session]:-$(basename "$repo")-${branch//\//-}}"
+  local session_name
+  session_name=$(_w_session_name "$repo" "$branch" "${W_PROFILE[session]:-}")
 
-  if tmux has-session -t "$session_name" 2>/dev/null; then
+  if tmux has-session -t "=$session_name" 2>/dev/null; then
     echo "🔌 Reattaching to $session_name"
-    tmux attach-session -t "$session_name"
+    tmux attach-session -t "=$session_name"
     return 0
   fi
 
@@ -563,14 +651,14 @@ _w_dev() {
     wdir="${wdir:-$dest}"
 
     echo "  🪟 $wname"
-    tmux new-window -t "$session_name" -n "$wname" -c "$wdir"
+    tmux new-window -t "=$session_name:" -n "$wname" -c "$wdir"
     if [[ -n "$wcmd" ]] && (( allow )); then
-      tmux send-keys -t "$session_name:$wname" "$wcmd" Enter
+      tmux send-keys -t "=$session_name:$wname" "$wcmd" Enter
     fi
   done
 
-  tmux select-window -t "${session_name}:shell"
-  tmux attach-session -t "$session_name"
+  tmux select-window -t "=${session_name}:shell"
+  tmux attach-session -t "=$session_name"
 }
 
 # ── Core commands ──────────────────────────────────────────────────
@@ -847,6 +935,8 @@ Usage: worktree dev [<branch>]
 Launch a tmux dev session defined by .worktree.toml in the repo root.
 
   - If no <branch> is given and you're inside a worktree, uses that one.
+  - With a <branch>, the worktree git has it checked out in is used, but only
+    if it is under <repo>-worktrees/.
   - The branch name is matched against profile `branches` globs.
   - First matching profile wins; falls back to [profile.default].
   - pre and window `run` commands execute only when
@@ -894,7 +984,10 @@ Config format (.worktree.toml):
 Profile fields:
   branches   comma-separated glob patterns matched against the branch
              name (e.g. "fe/*, frontend/*"). First matching profile wins.
-  session    tmux session name override (default: <repo>-<branch>)
+  session    tmux session name override (default: <repo>-<branch>, / as -).
+             tmux stores . and : as _, so does worktree; if a \, $, control
+             or non-ASCII byte had to be replaced, a checksum is appended.
+             `tmux ls` shows the resulting name.
 
 Setup entries ([[profile.<name>.setup]]):
   run        command to execute in the worktree root (runs once on worktree add)
@@ -916,17 +1009,31 @@ EOF
     return 1
   fi
 
+  # Without a branch, use the worktree we are in: the branch git has checked
+  # out there, never a guess from the directory name.
+  local dest
   if [[ -z "$branch" ]]; then
-    if [[ "$PWD" == "$wtdir"/* ]]; then
-      branch="${PWD#$wtdir/}"
-      branch="${branch%%/*}"
-    else
+    dest=$(_w_current_worktree_path "$wtdir") || {
       echo "Not inside a worktree. Specify a branch: worktree dev <branch>"
       return 1
-    fi
+    }
+    branch=$(_w_worktree_branch "$dest") || {
+      echo "HEAD is detached in $dest (no branch). Check out a branch there first (git switch <branch>)"
+      return 1
+    }
+  else
+    # The worktree git has this branch checked out in, wherever it is.
+    dest=$(_w_branch_worktree_path "$repo" "$branch" "$wtdir")
+    case $? in
+      0) ;;
+      2) echo "Branch '$branch' is checked out in the main working tree ($dest), not in a worktree"
+         return 1 ;;
+      3) echo "Branch '$branch' is checked out in $dest, outside $wtdir; worktree only handles worktrees under $wtdir"
+         return 1 ;;
+      *) echo "No worktree has branch '$branch' checked out (see: worktree ls)"
+         return 1 ;;
+    esac
   fi
-
-  local dest="$wtdir/$branch"
   if [[ ! -d "$dest" ]]; then
     echo "No worktree at $dest"
     return 1
@@ -946,23 +1053,39 @@ Remove a worktree and delete the branch.
 
   - If no <branch> is given and you're inside a worktree (not the main
     repo), the current worktree is used.
+  - With a <branch>, the worktree git has it checked out in is used, but only
+    if it is under <repo>-worktrees/ (other worktrees are left alone).
   - You'll be asked to type the branch name to confirm.
   - Both the worktree and the local branch are deleted.
 EOF
     return 0
   fi
 
+  # Without a branch, use the worktree we are in: the branch git has checked
+  # out there, never a guess from the directory name.
+  local dest
   if [[ -z "$branch" ]]; then
-    if [[ "$PWD" == "$wtdir"/* ]]; then
-      branch="${PWD#$wtdir/}"
-      branch="${branch%%/*}"
-    else
+    dest=$(_w_current_worktree_path "$wtdir") || {
       echo "Not inside a worktree. Specify a branch: worktree rm <branch>"
       return 1
-    fi
+    }
+    branch=$(_w_worktree_branch "$dest") || {
+      echo "HEAD is detached in $dest (no branch), so it has no branch to remove. Remove the directory with: git worktree remove '$dest'"
+      return 1
+    }
+  else
+    # The worktree git has this branch checked out in, wherever it is.
+    dest=$(_w_branch_worktree_path "$repo" "$branch" "$wtdir")
+    case $? in
+      0) ;;
+      2) echo "Branch '$branch' is checked out in the main working tree ($dest), not in a worktree"
+         return 1 ;;
+      3) echo "Branch '$branch' is checked out in $dest, outside $wtdir; worktree only handles worktrees under $wtdir"
+         return 1 ;;
+      *) echo "No worktree has branch '$branch' checked out (see: worktree ls)"
+         return 1 ;;
+    esac
   fi
-
-  local dest="$wtdir/$branch"
 
   if [[ ! -d "$dest" ]]; then
     echo "No worktree at $dest"
@@ -979,10 +1102,12 @@ EOF
   fi
 
   # Kill tmux session if one exists for this worktree
-  local session_guess="${repo:t}-${branch//\//-}"
-  tmux kill-session -t "$session_guess" 2>/dev/null
+  local session_guess
+  session_guess=$(_w_session_name "$repo" "$branch")
+  tmux kill-session -t "=$session_guess" 2>/dev/null
 
-  [[ "$PWD" == "$dest"* ]] && cd "$repo"
+  # Leave the worktree first if we are in it (or below it).
+  [[ "${PWD:A}" == "$dest" || "${PWD:A}" == "$dest"/* ]] && cd "$repo"
 
   echo "🗑️  Removing worktree: $branch"
   git -C "$repo" worktree remove "$dest" || return 1

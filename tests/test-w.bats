@@ -53,6 +53,9 @@ setup() {
 }
 
 teardown() {
+  # Stop whatever a test left running in the background (also when it failed
+  # half-way): an orphan holding one of bats' fds keeps bats waiting forever.
+  _bg_stop
   # Stop the private tmux server, if a test started one: a detached server
   # inherits bats' output pipe and would keep bats waiting forever.
   if [ -n "$REAL_TMUX" ]; then
@@ -415,6 +418,206 @@ TOML
   [ -d "$WTS/abort-branch" ]
 }
 
+@test "w rm: without a branch, removes the slash-branch worktree we are in" {
+  cd "$REPO"
+  worktree add feature/foo >/dev/null 2>&1
+  mkdir -p "$WTS/feature/foo/sub"
+  run bash -c "echo 'feature/foo' | (source '$REPO_ROOT/w.sh' && cd '$WTS/feature/foo/sub' && worktree rm 2>&1)"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"delete branch 'feature/foo'"* ]]
+  [ ! -d "$WTS/feature/foo" ]
+  run git -C "$REPO" show-ref --verify --quiet refs/heads/feature/foo
+  [ "$status" -ne 0 ]
+}
+
+@test "w rm: leaves the worktree it removes, to the main repo" {
+  cd "$REPO"
+  worktree add foo >/dev/null 2>&1
+  mkdir -p "$WTS/foo/sub"
+  cd "$WTS/foo/sub"
+  worktree rm foo <<< "foo" >/dev/null 2>&1
+  [ ! -d "$WTS/foo" ]
+  [ "$(pwd -P)" = "$(cd "$REPO" && pwd -P)" ]
+}
+
+@test "w rm: keeps the cwd in a sibling worktree whose name starts with the removed one" {
+  cd "$REPO"
+  worktree add foo >/dev/null 2>&1
+  worktree add foo-bar >/dev/null 2>&1
+  cd "$WTS/foo-bar"
+  worktree rm foo <<< "foo" >/dev/null 2>&1
+  [ ! -d "$WTS/foo" ]
+  [ -d "$WTS/foo-bar" ]
+  [ "$(pwd -P)" = "$(cd "$WTS/foo-bar" && pwd -P)" ]
+}
+
+@test "w rm: without a branch, a detached HEAD fails closed" {
+  cd "$REPO"
+  git -C "$REPO" worktree add --detach "$WTS/feature/detached" -q
+  run bash -c "echo 'feature' | (source '$REPO_ROOT/w.sh' && cd '$WTS/feature/detached' && worktree rm 2>&1)"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"HEAD is detached"* ]]
+  # the hint is a way out: not "specify a branch" (no branch has this worktree)
+  [[ "$output" == *"git worktree remove '$WTS/feature/detached'"* ]]
+  [[ "$output" != *"Specify a branch"* ]]
+  [[ "$output" != *"Type the name"* ]]
+  [ -d "$WTS/feature/detached" ]
+}
+
+@test "w rm: without a branch, works in a repo path with spaces" {
+  local sp="$TEST_DIR/my repo"
+  git clone -q "$TEST_DIR/remote.git" "$sp"
+  cd "$sp"
+  worktree add feature/spaced >/dev/null 2>&1
+  [ -d "$TEST_DIR/my repo-worktrees/feature/spaced" ]
+  cd "$TEST_DIR/my repo-worktrees/feature/spaced"
+  run bash -c 'echo "feature/spaced" | (source "$REPO_ROOT/w.sh" && worktree rm 2>&1)'
+  [ "$status" -eq 0 ]
+  [ ! -d "$TEST_DIR/my repo-worktrees/feature/spaced" ]
+  run git -C "$sp" show-ref --verify --quiet refs/heads/feature/spaced
+  [ "$status" -ne 0 ]
+}
+
+# An explicit branch is looked up in `git worktree list`, never mapped to
+# <worktrees>/<branch>.
+
+@test "w rm <branch>: removes the worktree git has the branch in, whatever its directory" {
+  cd "$REPO"
+  git -C "$REPO" worktree add -q -b feature/deep "$WTS/flat-dir"
+  run bash -c "echo feature/deep | (source '$REPO_ROOT/w.sh' && cd '$REPO' && worktree rm feature/deep 2>&1)"
+  [ "$status" -eq 0 ]
+  [ ! -d "$WTS/flat-dir" ]
+  run git -C "$REPO" show-ref --verify --quiet refs/heads/feature/deep
+  [ "$status" -ne 0 ]
+}
+
+@test "w rm <branch>: never removes a worktree only because its directory has the branch's name" {
+  cd "$REPO"
+  # $WTS/foo holds branch bar; branch foo lives in $WTS/other
+  git -C "$REPO" worktree add -q -b bar "$WTS/foo"
+  git -C "$REPO" worktree add -q -b foo "$WTS/other"
+  run bash -c "echo foo | (source '$REPO_ROOT/w.sh' && cd '$REPO' && worktree rm foo 2>&1)"
+  [ "$status" -eq 0 ]
+  [ -d "$WTS/foo" ]
+  [ "$(git -C "$WTS/foo" symbolic-ref HEAD)" = "refs/heads/bar" ]
+  [ ! -d "$WTS/other" ]
+  run git -C "$REPO" show-ref --verify --quiet refs/heads/foo
+  [ "$status" -ne 0 ]
+}
+
+@test "w rm <branch>: a branch with no worktree fails closed without prompting" {
+  cd "$REPO"
+  git -C "$REPO" branch lonely
+  mkdir -p "$WTS/lonely"
+  run bash -c "echo lonely | (source '$REPO_ROOT/w.sh' && cd '$REPO' && worktree rm lonely 2>&1)"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"No worktree has branch 'lonely' checked out"* ]]
+  [[ "$output" != *"Type the name"* ]]
+  [ -d "$WTS/lonely" ]
+  git -C "$REPO" show-ref --verify --quiet refs/heads/lonely
+}
+
+@test "w rm <branch>: the branch of the main working tree is refused" {
+  cd "$REPO"
+  run bash -c "echo main | (source '$REPO_ROOT/w.sh' && cd '$REPO' && worktree rm main 2>&1)"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"checked out in the main working tree ($REPO)"* ]]
+  [[ "$output" != *"Type the name"* ]]
+  git -C "$REPO" show-ref --verify --quiet refs/heads/main
+}
+
+@test "w rm <branch>: a worktree outside <repo>-worktrees is refused, as without a branch" {
+  cd "$REPO"
+  git -C "$REPO" worktree add -q -b elsewhere "$TEST_DIR/scratch-wt"
+  run bash -c "echo elsewhere | (source '$REPO_ROOT/w.sh' && cd '$REPO' && worktree rm elsewhere 2>&1)"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"outside $WTS"* ]]
+  [[ "$output" != *"Type the name"* ]]
+  [ -d "$TEST_DIR/scratch-wt" ]
+  git -C "$REPO" show-ref --verify --quiet refs/heads/elsewhere
+}
+
+@test "w dev <branch>: a worktree outside <repo>-worktrees is refused" {
+  _write_dev_toml
+  _fake_tmux
+  cd "$REPO"
+  git -C "$REPO" worktree add -q -b elsewhere "$TEST_DIR/scratch-wt"
+  PATH="$TEST_DIR/bin:$PATH" run worktree dev elsewhere
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"outside $WTS"* ]]
+  [[ "$output" != *"Starting dev session"* ]]
+}
+
+@test "w rm <branch>: the worktrees dir itself, or a sibling sharing its prefix, is not 'under' it" {
+  cd "$REPO"
+  git -C "$REPO" worktree add -q -b sib "$WTS-extra/sib"
+  run bash -c "echo sib | (source '$REPO_ROOT/w.sh' && cd '$REPO' && worktree rm sib 2>&1)"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"outside $WTS"* ]]
+  [ -d "$WTS-extra/sib" ]
+}
+
+@test "_w_branch_worktree_path: a cd wrapper that prints cannot change the path" {
+  cd "$REPO"
+  git -C "$REPO" worktree add -q -b hooked "$WTS/hooked"
+  cd() { echo "CD-NOISE"; command cd "$@"; }
+  local got rc=0
+  got=$(_w_branch_worktree_path "$REPO" hooked "$WTS") || rc=$?
+  unset -f cd
+  [ "$rc" -eq 0 ]
+  [ "$got" = "$(command cd "$WTS/hooked" && pwd -P)" ]
+}
+
+@test "w dev <branch>: starts the session in the worktree git has the slash branch in" {
+  _write_dev_toml
+  _fake_tmux
+  git -C "$REPO" worktree add -q -b feature/devdeep "$WTS/devflat"
+  PATH="$TEST_DIR/bin:$PATH"
+  cd "$REPO"
+  run worktree dev feature/devdeep
+  [ "$status" -eq 0 ]
+  grep -q -- "^new-session -d -s repo-feature-devdeep -c $WTS/devflat " "$TEST_DIR/tmux.log"
+}
+
+@test "w dev <branch>: a branch with no worktree fails closed" {
+  _write_dev_toml
+  _fake_tmux
+  git -C "$REPO" branch devlonely
+  mkdir -p "$WTS/devlonely"
+  PATH="$TEST_DIR/bin:$PATH"
+  cd "$REPO"
+  run worktree dev devlonely
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"No worktree has branch 'devlonely' checked out"* ]]
+  run grep -c 'new-session' "$TEST_DIR/tmux.log"
+  [ "$output" = "0" ]
+}
+
+@test "w dev: without a branch, uses the slash branch checked out here" {
+  _write_dev_toml
+  _fake_tmux
+  cd "$REPO"
+  worktree add feature/devslash >/dev/null 2>&1
+  PATH="$TEST_DIR/bin:$PATH"
+  cd "$WTS/feature/devslash"
+  run worktree dev
+  [ "$status" -eq 0 ]
+  grep -q -- '-s repo-feature-devslash ' "$TEST_DIR/tmux.log"
+}
+
+@test "w dev: without a branch, a detached HEAD fails closed" {
+  _write_dev_toml
+  _fake_tmux
+  git -C "$REPO" worktree add --detach "$WTS/feature/devdetached" -q
+  PATH="$TEST_DIR/bin:$PATH"
+  cd "$WTS/feature/devdetached"
+  run worktree dev
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"HEAD is detached"* ]]
+  run grep -c 'new-session' "$TEST_DIR/tmux.log"
+  [ "$output" = "0" ]
+}
+
 # ── worktree dev ───────────────────────────────────────────────────
 
 @test "w dev: fails without .worktree.toml" {
@@ -494,6 +697,161 @@ EOS
   printf 'interrupt test: output=[%s] left=[%s]\n' "$output" "$left" >&3
   [ -z "$left" ]
   [ "$output" = "status=130" ]
+}
+
+# ── tmux sessions are matched by exact name ────────────────────────
+#
+# These use the real tmux against the private server under TEST_DIR (see
+# setup). A plain `-t name` also matches a session whose name only starts with
+# `name`; worktree must never kill or attach such a session.
+
+# Start a detached session on the private server. Its output and bats' fd 3
+# are closed so the server cannot keep bats' pipes open.
+_tmux_session() {
+  "$REAL_TMUX" new-session -d -s "$1" </dev/null >/dev/null 2>&1 3>&-
+}
+
+_tmux_has() {
+  "$REAL_TMUX" has-session -t "=$1" </dev/null >/dev/null 2>&1 3>&-
+}
+
+# A tmux on PATH that passes everything to the real tmux, except that
+# attach-session (which needs a terminal) logs the session its target
+# resolves to (list-windows takes a target-session, as attach-session does).
+_attach_logging_tmux() {
+  mkdir -p "$TEST_DIR/bin"
+  cat > "$TEST_DIR/bin/tmux" <<FAKE
+#!/bin/sh
+if [ "\$1" = attach-session ]; then
+  [ "\$2" = -t ] || exit 1
+  "$REAL_TMUX" list-windows -t "\$3" -F '#{session_name}' 2>/dev/null | head -n 1 >> "$TEST_DIR/attach.log"
+  exit
+fi
+exec "$REAL_TMUX" "\$@"
+FAKE
+  chmod +x "$TEST_DIR/bin/tmux"
+  : > "$TEST_DIR/attach.log"
+}
+
+@test "tmux exact: w rm does not kill a session that only starts with the name" {
+  [ -n "$REAL_TMUX" ] || skip "tmux not installed"
+  cd "$REPO"
+  worktree add foo >/dev/null 2>&1
+  _tmux_session repo-foo-bar
+  run bash -c "echo foo | (source '$REPO_ROOT/w.sh' && cd '$REPO' && worktree rm foo 2>&1)"
+  [ "$status" -eq 0 ]
+  [ ! -d "$WTS/foo" ]
+  _tmux_has repo-foo-bar
+}
+
+@test "tmux exact: w rm kills its own session and leaves the longer one" {
+  [ -n "$REAL_TMUX" ] || skip "tmux not installed"
+  cd "$REPO"
+  worktree add foo >/dev/null 2>&1
+  _tmux_session repo-foo-bar
+  _tmux_session repo-foo
+  run bash -c "echo foo | (source '$REPO_ROOT/w.sh' && cd '$REPO' && worktree rm foo 2>&1)"
+  [ "$status" -eq 0 ]
+  run _tmux_has repo-foo
+  [ "$status" -ne 0 ]
+  _tmux_has repo-foo-bar
+}
+
+@test "tmux exact: w dev does not attach a session that only starts with the name" {
+  [ -n "$REAL_TMUX" ] || skip "tmux not installed"
+  _write_dev_toml
+  cd "$REPO"
+  worktree add foo >/dev/null 2>&1
+  _tmux_session repo-foo-bar
+  _attach_logging_tmux
+  PATH="$TEST_DIR/bin:$PATH"
+  cd "$WTS/foo"
+  run worktree dev
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"Reattaching"* ]]
+  [ "$(cat "$TEST_DIR/attach.log")" = "repo-foo" ]
+  _tmux_has repo-foo
+  # the new windows went to repo-foo, none to repo-foo-bar
+  [ "$("$REAL_TMUX" list-windows -t =repo-foo-bar -F x 3>&- | wc -l | tr -d ' ')" = "1" ]
+  [ "$("$REAL_TMUX" list-windows -t =repo-foo -F '#W' 3>&- | tr '\n' ' ')" = "shell server " ]
+}
+
+@test "tmux exact: w dev reattaches its own session, not the longer one" {
+  [ -n "$REAL_TMUX" ] || skip "tmux not installed"
+  _write_dev_toml
+  cd "$REPO"
+  worktree add foo >/dev/null 2>&1
+  _tmux_session repo-foo-bar
+  _tmux_session repo-foo
+  _attach_logging_tmux
+  PATH="$TEST_DIR/bin:$PATH"
+  cd "$WTS/foo"
+  run worktree dev
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Reattaching to repo-foo"* ]]
+  [ "$(cat "$TEST_DIR/attach.log")" = "repo-foo" ]
+}
+
+# ── tmux session names tmux would rewrite ──────────────────────────
+#
+# tmux stores a session name with '.' and ':' as '_' (and escapes '\\', '$'
+# and control characters), so worktree must use that stored form everywhere.
+
+@test "tmux names: _w_tmux_name maps what tmux rewrites or escapes to _" {
+  [ "$(_w_tmux_name 'my.re:po-fix/v1.2')" = "my_re_po-fix/v1_2" ]
+  # a replaced byte other than . and : adds a checksum of the original (below)
+  [[ "$(_w_tmux_name "$(printf 'a\\b$c\tdé e')")" == "a_b_c_d__ e-"[0-9]* ]]
+  [ "$(_w_tmux_name 'plain-name_09 ok')" = "plain-name_09 ok" ]
+}
+
+@test "tmux names: different non-ASCII names of the same length stay different sessions" {
+  local a b
+  a=$(_w_session_name /x/repo 日本語)
+  b=$(_w_session_name /x/repo 한국어)
+  [ "$a" != "$b" ]
+  [[ "$a" == "repo-_________-"[0-9]* ]]
+  [ "$a" = "$(_w_session_name /x/repo 日本語)" ]     # stable
+  # names that only differ in what tmux itself rewrites ('.' and ':') need no suffix
+  [ "$(_w_session_name /x/repo 'a.b')" = "repo-a_b" ]
+  # \\ and $ collide with '_' the same way
+  [ "$(_w_tmux_name 'a_b')" != "$(_w_tmux_name 'a$b')" ]
+}
+
+@test "tmux names: the session override is made tmux-safe too" {
+  [ "$(_w_session_name /x/my.repo fix/v1.2)" = "my_repo-fix-v1_2" ]
+  [ "$(_w_session_name /x/repo b 'my.session:1')" = "my_session_1" ]
+}
+
+@test "tmux names: w dev and w rm work with . and : in the repo and . in the branch" {
+  [ -n "$REAL_TMUX" ] || skip "tmux not installed"
+  local r="$TEST_DIR/my.re:po" s="my_re_po-fix-v1_2"
+  git clone -q "$TEST_DIR/remote.git" "$r"
+  REPO="$r" _write_dev_toml
+  cd "$r"
+  worktree add fix/v1.2 >/dev/null 2>&1
+  [ -d "$r-worktrees/fix/v1.2" ]
+  _attach_logging_tmux
+  PATH="$TEST_DIR/bin:$PATH"
+  cd "$r-worktrees/fix/v1.2"
+
+  run worktree dev
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TEST_DIR/attach.log")" = "$s" ]
+  [ "$("$REAL_TMUX" list-windows -t "=$s" -F '#W' 3>&- | tr '\n' ' ')" = "shell server " ]
+  [[ "$output" == *"Starting dev session: $s "* ]]
+
+  # the second run finds the same session instead of creating another
+  : > "$TEST_DIR/attach.log"
+  run worktree dev
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Reattaching to $s"* ]]
+  [ "$(cat "$TEST_DIR/attach.log")" = "$s" ]
+  [ "$("$REAL_TMUX" list-sessions -F x 3>&- | wc -l | tr -d ' ')" = "1" ]
+
+  run bash -c "echo fix/v1.2 | (source '$REPO_ROOT/w.sh' && cd '$r' && worktree rm fix/v1.2 2>&1)"
+  [ "$status" -eq 0 ]
+  run _tmux_has "$s"
+  [ "$status" -ne 0 ]
 }
 
 # ── worktree outside a repo ────────────────────────────────────────
@@ -975,6 +1333,183 @@ _gh_setup() {
   [[ "$output" == *"Examples:"* ]]
 }
 
+# ── _w_load_config temp dirs ───────────────────────────────────────
+
+# ── Background processes ─────────────────────────────────────────
+#
+# A test that kills a running worktree leaves its subshells behind: killing a
+# shell does not kill the subshells and commands it started (there is no job
+# control, so no process group of their own to signal). Such an orphan keeps
+# running after the test, holds whatever fds it inherited and, if one of them
+# is bats' output, keeps bats (and make, and a CI job) from ever finishing.
+#
+# _bg_start CMD...: run CMD in the background with stdin, stdout and stderr on
+# /dev/null and every other fd up to 9 closed (bats' fd 3 and the files and
+# pipes it keeps on 4-9), and record its pid in BG_PID and for teardown.
+# _bg_tree PID: PID and all its descendants (ps -A -o pid= -o ppid=, POSIX).
+# _bg_stop [PID...]: TERM the given pids (default: every tree _bg_start began,
+# as seen now), wait for them to exit (zombies count as gone), KILL what is
+# left after ~10s, and reap the direct children. Ends with none of them alive.
+
+_BG_PIDS=""
+
+_bg_start() {
+  "$@" </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
+  BG_PID=$!
+  _BG_PIDS="$_BG_PIDS $BG_PID"
+}
+
+_bg_tree() {
+  ps -A -o pid= -o ppid= | awk -v root="$1" '
+    { kids[$2] = kids[$2] " " $1 }
+    END {
+      todo = root; out = ""
+      while (todo != "") {
+        n = split(todo, a, " "); todo = ""
+        for (i = 1; i <= n; i++) { out = out " " a[i]; todo = todo " " kids[a[i]] }
+        sub(/^ +/, "", todo)
+      }
+      print out
+    }'
+}
+
+_bg_stop() {
+  local pids="$*" p alive n=0
+  if [ -z "$pids" ]; then
+    for p in $_BG_PIDS; do pids="$pids $(_bg_tree "$p")"; done
+  fi
+  # shellcheck disable=SC2086  # split on purpose: pids is a space-separated list
+  [ -z "${pids// /}" ] || kill -TERM $pids 2>/dev/null || true
+  while :; do
+    alive=""
+    for p in $pids; do
+      case "$(ps -o stat= -p "$p" 2>/dev/null)" in
+        ""|Z*) ;;                    # gone, or a zombie waiting to be reaped
+        *) alive="$alive $p" ;;
+      esac
+    done
+    [ -z "$alive" ] && break
+    if [ "$n" -ge 100 ]; then
+      # shellcheck disable=SC2086  # split on purpose: alive is a space-separated list
+      kill -KILL $alive 2>/dev/null || true
+      sleep 0.1
+      break
+    fi
+    sleep 0.1; n=$((n + 1))
+  done
+  for p in $_BG_PIDS; do wait "$p" 2>/dev/null || true; done
+  _BG_PIDS=""
+  return 0
+}
+
+# Point TMPDIR at a private, empty dir so w-cfg.* dirs can be counted.
+_private_tmpdir() {
+  mkdir -p "$TEST_DIR/tmp"
+  export TMPDIR="$TEST_DIR/tmp"
+}
+
+_cfg_dir_count() {
+  find "$TMPDIR" -maxdepth 1 -name 'w-cfg.*' | wc -l | tr -d ' '
+}
+
+@test "w-cfg: _w_load_config leaves no temp dir for a missing config" {
+  _private_tmpdir
+  _w_load_config "$TEST_DIR/nope.toml" anything || true
+  [ "$(_cfg_dir_count)" = "0" ]
+  [ -z "$W_CFG_PROFILE" ]
+}
+
+@test "w-cfg: _w_load_config leaves no temp dir when no profile matches" {
+  _private_tmpdir
+  printf '[profile.fe]\nbranches = "fe/*"\n' > "$TEST_DIR/test.toml"
+  local rc=0
+  _w_load_config "$TEST_DIR/test.toml" be/x || rc=$?
+  [ "$rc" -eq 1 ]
+  [ "$(_cfg_dir_count)" = "0" ]
+  [ -z "$W_CFG_PROFILE" ]
+}
+
+@test "w-cfg: a successful _w_load_config creates no temp dir or file" {
+  _private_tmpdir
+  printf '[profile.default]\nbranches = "*"\n\n[[profile.default.windows]]\nname = "a"\n' > "$TEST_DIR/test.toml"
+  _w_load_config "$TEST_DIR/test.toml" anything
+  [ "$W_CFG_PROFILE" = "default" ]
+  [ "$W_CFG_WIN_COUNT" = "1" ]
+  [ "$(_cfg_dir_count)" = "0" ]
+  [ -z "$(ls -A "$TMPDIR")" ]
+}
+
+@test "w-cfg: _w_load_config killed mid-parse leaves no temp dir" {
+  _private_tmpdir
+  # big enough that parsing is still far from done when the kill lands
+  { printf '[profile.default]\nbranches = "*"\n'
+    awk 'BEGIN { for (i = 0; i < 50000; i++) print "k" i " = \"v\"" }'
+  } > "$TEST_DIR/big.toml"
+  # The parser announces that it has started (its first _w_trim call touches
+  # a marker); the test waits for that, not for a fixed time, so it kills the
+  # shell mid-parse on a fast machine as well as a slow one.
+  _bg_start sh -c '. "$1"; mark="$3"
+    _w_trim() {
+      [ -e "$mark" ] || : > "$mark"
+      set -- "${1#"${1%%[! 	]*}"}"
+      printf "%s" "${1%"${1##*[! 	]}"}"
+    }
+    _w_load_config "$2" anything' sh "$REPO_ROOT/w.sh" "$TEST_DIR/big.toml" "$TEST_DIR/parsing"
+  local pid=$BG_PID tree n=0
+  while [ ! -e "$TEST_DIR/parsing" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  [ -e "$TEST_DIR/parsing" ]
+  kill -0 "$pid"                  # 50000 lines to go: the kill lands mid-parse
+  tree=$(_bg_tree "$pid")
+  kill -TERM "$pid"
+  wait "$pid" || true
+  _bg_stop $tree                  # and whatever the killed shell left running
+  [ "$(_cfg_dir_count)" = "0" ]
+  [ -z "$(ls -A "$TMPDIR")" ]
+}
+
+@test "w-cfg: w add, w dev and their error paths leave no temp dirs" {
+  _private_tmpdir
+  _write_dev_toml
+  printf '\n[[profile.default.setup]]\nrun = "true"\n' >> "$REPO/.worktree.toml"
+  _fake_tmux
+  cd "$REPO"
+
+  # normal: add (dep-dir lookup + setup) and dev
+  worktree add cfg-normal >/dev/null 2>&1
+  [ -d "$WTS/cfg-normal" ]
+  [ "$(_cfg_dir_count)" = "0" ]
+  cd "$WTS/cfg-normal"
+  PATH="$TEST_DIR/bin:$PATH" worktree dev >/dev/null 2>&1
+  [ "$(_cfg_dir_count)" = "0" ]
+
+  # error: an allowed pre command fails and dev aborts
+  printf '[profile.default]\nbranches = "*"\n\n[[profile.default.pre]]\nrun = "false"\n' > "$REPO/.worktree.toml"
+  export WORKTREE_ALLOW_REPO_COMMANDS=1
+  PATH="$TEST_DIR/bin:$PATH" run worktree dev
+  unset WORKTREE_ALLOW_REPO_COMMANDS
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"aborting session"* ]]
+  [ "$(_cfg_dir_count)" = "0" ]
+
+  # error: no profile matches the branch
+  printf '[profile.fe]\nbranches = "fe/*"\n' > "$REPO/.worktree.toml"
+  cd "$REPO"
+  worktree add cfg-nomatch >/dev/null 2>&1
+  cd "$WTS/cfg-nomatch"
+  run worktree dev
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no matching profile"* ]]
+  [ "$(_cfg_dir_count)" = "0" ]
+
+  # missing config
+  rm "$REPO/.worktree.toml"
+  cd "$REPO"
+  worktree add cfg-missing >/dev/null 2>&1
+  [ -d "$WTS/cfg-missing" ]
+  [ "$(_cfg_dir_count)" = "0" ]
+  [ -z "${W_CFG_PROFILE:-}" ]
+}
+
 # ── TOML config parser ─────────────────────────────────────────────
 
 @test "_w_load_config: matches fe/* to frontend profile" {
@@ -992,8 +1527,8 @@ branches = "*"
 run = "echo default"
 TOML
   _w_load_config "$TEST_DIR/test.toml" "fe/my-feature"
-  profile=$(head -1 "$W_CFG_DIR/profile")
-  setup=$(head -1 "$W_CFG_DIR/setup_cmds")
+  profile=$W_CFG_PROFILE
+  setup=$(_w_cfg_nth "$W_CFG_SETUP" 1)
   [ "$profile" = "frontend" ]
   [ "$setup" = "echo fe" ]
 }
@@ -1013,8 +1548,8 @@ branches = "*"
 run = "echo default"
 TOML
   _w_load_config "$TEST_DIR/test.toml" "random-branch"
-  profile=$(head -1 "$W_CFG_DIR/profile")
-  setup=$(head -1 "$W_CFG_DIR/setup_cmds")
+  profile=$W_CFG_PROFILE
+  setup=$(_w_cfg_nth "$W_CFG_SETUP" 1)
   [ "$profile" = "default" ]
   [ "$setup" = "echo default" ]
 }
@@ -1034,7 +1569,7 @@ branches = "fe/*"
 run = "echo broad"
 TOML
   _w_load_config "$TEST_DIR/test.toml" "fe/auth-fix"
-  profile=$(head -1 "$W_CFG_DIR/profile")
+  profile=$W_CFG_PROFILE
   [ "$profile" = "specific" ]
 }
 
@@ -1067,8 +1602,8 @@ branches = "*"
 run = "echo hello"
 TOML
   _w_load_config "$TEST_DIR/test.toml" "anything"
-  profile=$(head -1 "$W_CFG_DIR/profile")
-  setup=$(head -1 "$W_CFG_DIR/setup_cmds")
+  profile=$W_CFG_PROFILE
+  setup=$(_w_cfg_nth "$W_CFG_SETUP" 1)
   [ "$profile" = "default" ]
   [ "$setup" = "echo hello" ]
 }
@@ -1188,6 +1723,66 @@ TOML
   [ -d "$WTS/toml-e2e/extra_pkgs" ]       # profile extends
 }
 
+@test "_w_load_config: windows between other tables keep their own fields" {
+  cat > "$TEST_DIR/test.toml" <<'TOML'
+[profile.other]
+branches = "x/*"
+
+[[profile.other.windows]]
+name = "not-mine"
+
+[profile.default]
+branches = "*"
+session = "first"
+session = "second"
+
+[[profile.default.windows]]
+name = "one"
+run = "echo 1"
+
+[[profile.default.pre]]
+run = "echo pre"
+
+[[profile.default.windows]]
+dir = "sub"
+
+[[profile.other.windows]]
+name = "not-mine-either"
+
+[[profile.default.windows]]
+name = "three"
+TOML
+  _w_load_config "$TEST_DIR/test.toml" "anything"
+  [ "$W_CFG_PROFILE" = "default" ]
+  [ "$(_w_cfg_get session)" = "first" ]
+  [ -z "$(_w_cfg_get nope)" ]
+  [ "$W_CFG_WIN_COUNT" = "3" ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_NAMES" 1)" = "one" ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_CMDS" 1)" = "echo 1" ]
+  [ -z "$(_w_cfg_nth "$W_CFG_WIN_NAMES" 2)" ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_DIRS" 2)" = "sub" ]
+  [ -z "$(_w_cfg_nth "$W_CFG_WIN_CMDS" 2)" ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_NAMES" 3)" = "three" ]
+  [ "$W_CFG_PRE" = "echo pre
+" ]
+}
+
+@test "_w_load_config: window name, dir and run keep backslashes verbatim" {
+  cat > "$TEST_DIR/test.toml" <<'TOML'
+[profile.default]
+branches = "*"
+
+[[profile.default.windows]]
+name = "a\tb\\c"
+dir = "d\ne"
+run = "printf %s a\tb\\c"
+TOML
+  _w_load_config "$TEST_DIR/test.toml" anything
+  [ "$(_w_cfg_nth "$W_CFG_WIN_NAMES" 1)" = 'a\tb\\c' ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_DIRS" 1)" = 'd\ne' ]
+  [ "$(_w_cfg_nth "$W_CFG_WIN_CMDS" 1)" = 'printf %s a\tb\\c' ]
+}
+
 @test "_w_load_config: parses session override and window fields" {
   cat > "$TEST_DIR/test.toml" <<'TOML'
 [profile.frontend]
@@ -1205,9 +1800,9 @@ run = "make run-fe"
 TOML
   _w_load_config "$TEST_DIR/test.toml" "fe/thing"
   session=$(_w_cfg_get session)
-  win1=$(sed -n '1p' "$W_CFG_DIR/window_names")
-  win1_dir=$(sed -n '1p' "$W_CFG_DIR/window_dirs")
-  win2=$(sed -n '2p' "$W_CFG_DIR/window_names")
+  win1=$(_w_cfg_nth "$W_CFG_WIN_NAMES" 1)
+  win1_dir=$(_w_cfg_nth "$W_CFG_WIN_DIRS" 1)
+  win2=$(_w_cfg_nth "$W_CFG_WIN_NAMES" 2)
   [ "$session" = "my-session" ]
   [ "$win1" = "proxy" ]
   [ "$win1_dir" = "src/tsx" ]
