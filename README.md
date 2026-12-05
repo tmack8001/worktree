@@ -201,6 +201,8 @@ The `branches` field accepts comma-separated glob patterns. First matching profi
 
 `worktree dev` creates a tmux session with a `shell` window plus whatever windows are defined in the matched profile. If a session already exists, it reattaches.
 
+The session is named `<repo>-<branch>` (`/` becomes `-`) unless the profile sets `session`. tmux does not keep `.` and `:` in a session name, so worktree writes them as `_` (`fix/v1.2` in `my.repo` gives `my_repo-fix-v1_2`); `\`, `$`, control characters and non-ASCII bytes also become `_`, and then a checksum of the original name is appended so different names stay different sessions (`tmux ls` shows the result). `w rm <branch>` and `w dev <branch>` act on the worktree git has that branch checked out in, and only if it is under `../<repo>-worktrees/`.
+
 ```sh
 w fe/my-feature     # create worktree, run setup
 w dev               # launch tmux with defined windows
