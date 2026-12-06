@@ -674,6 +674,7 @@ test_help() {
   assert_contains "help shows name" "$output" "worktree — git worktree helper (aliases: w, wt)"
   assert_contains "help shows config" "$output" ".worktree.toml"
   assert_contains "help shows aliases" "$output" "are set up by default."
+  [[ "$output" == *"fast-forward the default-branch worktree"* ]] && pass "help lists sync" || fail "help does not list sync"
 }
 
 test_subcommand_help() {
@@ -1983,6 +1984,211 @@ echo "  w.zsh test suite"
 echo "═══════════════════════════════════════════════"
 echo ""
 
+# Free `main` in the clone, give it a worktree, and (unless "unmoved") move
+# the remote ahead from a second clone. Echoes the repo dir. Independent of
+# init.defaultBranch; prints nothing extra, and echoes "FIXTURE-BROKEN" paths
+# via a non-moving remote so tests fail loudly.
+_sync_fixture() {
+  local name="$1" mode="${2:-moved}"
+  local repo wts pusher bare before after
+  repo=$(setup_repo "$name")
+  wts="$TEST_ROOT/${name}-worktrees"
+  pusher="$TEST_ROOT/${name}-pusher"
+  bare="$TEST_ROOT/${name}-bare.git"
+  if [[ "$mode" != "maincheckout" ]]; then
+    git -C "$repo" checkout --detach -q >/dev/null 2>&1
+    mkdir -p "$wts"
+    git -C "$repo" worktree add "$wts/main" main -q >/dev/null 2>&1
+  fi
+  if [[ "$mode" == "moved" || "$mode" == "maincheckout" ]]; then
+    before=$(git -C "$bare" rev-parse refs/heads/main)
+    git clone -b main "$bare" "$pusher" -q >/dev/null 2>&1
+    echo moved > "$pusher/moved.txt"
+    git -C "$pusher" add moved.txt
+    git -C "$pusher" commit -qm "remote moved" >/dev/null 2>&1
+    git -C "$pusher" push -q origin main >/dev/null 2>&1
+    after=$(git -C "$bare" rev-parse refs/heads/main)
+    if [[ "$before" == "$after" || "$after" != "$(git -C "$pusher" rev-parse HEAD)" ]]; then
+      echo "FIXTURE-BROKEN: remote main did not move" >&2
+      echo "$TEST_ROOT/fixture-broken"
+      return 0
+    fi
+  fi
+  echo "$repo"
+}
+
+test_cd_failure() {
+  echo "── cd failure is not ignored ──"
+  local repo wts rc
+  repo=$(setup_repo "cd-fail"); wts="$TEST_ROOT/cd-fail-worktrees"
+  mkdir -p "$wts/target"
+  (
+    cd "$repo" && w add rm-guard >/dev/null 2>&1
+    cd "$wts/rm-guard"
+    cd() { return 1; }
+    echo rm-guard | _w_rm "$repo" "$wts" rm-guard >/dev/null 2>&1
+  )
+  assert_dir_exists "_w_rm keeps the worktree when it cannot leave it" "$wts/rm-guard"
+  ( cd() { return 1; }; _w_add "$repo" "$wts" target >/dev/null 2>&1 ); rc=$?
+  [[ $rc -ne 0 ]] && pass "_w_add (existing) returns non-zero when cd fails" || fail "_w_add ignored a failed cd"
+}
+
+test_sync() {
+  echo "── w sync ──"
+  local repo wts rc out before
+
+  repo=$(_sync_fixture "sync-ff"); wts="$TEST_ROOT/sync-ff-worktrees"
+  _w_sync "$repo" "$wts" >/dev/null 2>&1; rc=$?
+  assert_exit_code "clean main: exit 0" 0 "$rc"
+  [[ -f "$wts/main/moved.txt" ]] && pass "clean main fast-forwarded" || fail "clean main not fast-forwarded"
+  _w_sync "$repo" "$wts" >/dev/null 2>&1; rc=$?
+  assert_exit_code "already current: exit 0" 0 "$rc"
+
+  repo=$(_sync_fixture "sync-dirty"); wts="$TEST_ROOT/sync-dirty-worktrees"
+  echo scribble >> "$wts/main/README.md"
+  _w_sync "$repo" "$wts" >/dev/null 2>&1; rc=$?
+  assert_exit_code "dirty main: exit 2" 2 "$rc"
+  [[ ! -f "$wts/main/moved.txt" ]] && pass "dirty main not fast-forwarded" || fail "dirty main was fast-forwarded"
+  grep -q scribble "$wts/main/README.md" && pass "dirty main: edit kept" || fail "dirty main: edit lost"
+  assert_eq "dirty main: never stashed" "" "$(git -C "$wts/main" stash list)"
+
+  repo=$(_sync_fixture "sync-untracked"); wts="$TEST_ROOT/sync-untracked-worktrees"
+  echo scratch > "$wts/main/untracked.txt"
+  _w_sync "$repo" "$wts" >/dev/null 2>&1; rc=$?
+  assert_exit_code "untracked-only main: exit 2" 2 "$rc"
+  [[ ! -f "$wts/main/moved.txt" ]] && pass "untracked-only main not fast-forwarded" || fail "untracked-only main was fast-forwarded"
+  [[ -f "$wts/main/untracked.txt" ]] && pass "untracked file kept" || fail "untracked file removed"
+  assert_eq "untracked-only main: never stashed" "" "$(git -C "$wts/main" stash list)"
+
+  # Default branch checked out in the main repo itself (ordinary clone)
+  repo=$(_sync_fixture "sync-maincheckout" maincheckout); wts="$TEST_ROOT/sync-maincheckout-worktrees"
+  echo scribble >> "$repo/README.md"
+  echo scratch > "$repo/untracked.txt"
+  out=$(_w_sync "$repo" "$wts" 2>&1); rc=$?
+  assert_exit_code "dirty main checkout: exit 0 (fetched only)" 0 "$rc"
+  assert_contains "dirty main checkout: says not updated" "$out" "fetched only, not updated"
+  assert_contains "dirty main checkout: prints manual command" "$out" "git -C \"$repo\" merge --ff-only origin/main"
+  [[ ! -f "$repo/moved.txt" ]] && pass "dirty main checkout not fast-forwarded" || fail "dirty main checkout was fast-forwarded"
+  grep -q scribble "$repo/README.md" && pass "dirty main checkout: edit kept" || fail "dirty main checkout: edit lost"
+  [[ -f "$repo/untracked.txt" ]] && pass "dirty main checkout: untracked kept" || fail "dirty main checkout: untracked removed"
+  assert_eq "dirty main checkout: never stashed" "" "$(git -C "$repo" stash list)"
+
+  repo=$(_sync_fixture "sync-maincheckout-clean" maincheckout); wts="$TEST_ROOT/sync-maincheckout-clean-worktrees"
+  before=$(git -C "$repo" rev-parse HEAD)
+  out=$(_w_sync "$repo" "$wts" 2>&1); rc=$?
+  assert_exit_code "clean main checkout: exit 0 (fetched only)" 0 "$rc"
+  assert_contains "clean main checkout: says not updated" "$out" "fetched only, not updated"
+  [[ ! -f "$repo/moved.txt" ]] && pass "clean main checkout not fast-forwarded" || fail "clean main checkout was fast-forwarded"
+  assert_eq "clean main checkout: HEAD unchanged" "$before" "$(git -C "$repo" rev-parse HEAD)"
+
+  # Default branch in a linked worktree outside <repo>-worktrees/: fetched only
+  repo=$(_sync_fixture "sync-elsewhere" unmoved); wts="$TEST_ROOT/sync-elsewhere-worktrees"
+  git -C "$repo" worktree remove --force "$wts/main" >/dev/null 2>&1
+  git -C "$repo" worktree add "$TEST_ROOT/sync-elsewhere-other" main -q >/dev/null 2>&1
+  out=$(_w_sync "$repo" "$wts" 2>&1); rc=$?
+  assert_exit_code "worktree outside <repo>-worktrees: exit 0" 0 "$rc"
+  assert_contains "outside worktree: accurate wording" "$out" "checked out outside <repo>-worktrees/"
+  [[ "$out" != *"in the main repository"* ]] && pass "outside worktree: not called the main repository" || fail "outside worktree mislabelled as main repository"
+
+  repo=$(_sync_fixture "sync-spaces" unmoved); wts="$TEST_ROOT/sync spaces-worktrees"
+  mkdir -p "$wts"
+  git -C "$repo" checkout --detach -q >/dev/null 2>&1
+  git -C "$repo" worktree remove --force "$TEST_ROOT/sync-spaces-worktrees/main" >/dev/null 2>&1
+  git -C "$repo" worktree add "$wts/main" main -q >/dev/null 2>&1
+  echo local > "$wts/main/local.txt"
+  git -C "$wts/main" add local.txt
+  git -C "$wts/main" commit -qm local >/dev/null 2>&1
+  out=$(_w_sync "$repo" "$wts" 2>&1); rc=$?
+  assert_exit_code "ahead hint with spaced path: exit 2" 2 "$rc"
+  assert_contains "ahead hint quotes a path containing a space" "$out" "git -C \"$wts/main\" reset --keep origin/main"
+
+  repo=$(_sync_fixture "sync-dirty-current" unmoved); wts="$TEST_ROOT/sync-dirty-current-worktrees"
+  echo scribble >> "$wts/main/README.md"
+  echo scratch > "$wts/main/untracked.txt"
+  _w_sync "$repo" "$wts" >/dev/null 2>&1; rc=$?
+  assert_exit_code "dirty + current: exit 0" 0 "$rc"
+  [[ -f "$wts/main/untracked.txt" ]] && pass "dirty + current: untracked kept" || fail "dirty + current: untracked removed"
+  grep -q scribble "$wts/main/README.md" && pass "dirty + current: edit kept" || fail "dirty + current: edit lost"
+  assert_eq "dirty + current: no stash" "" "$(git -C "$wts/main" stash list)"
+
+  repo=$(_sync_fixture "sync-ahead" unmoved); wts="$TEST_ROOT/sync-ahead-worktrees"
+  echo local > "$wts/main/local.txt"
+  git -C "$wts/main" add local.txt
+  git -C "$wts/main" commit -qm "stray" >/dev/null 2>&1
+  before=$(git -C "$wts/main" rev-parse HEAD)
+  out=$(_w_sync "$repo" "$wts" 2>&1); rc=$?
+  assert_exit_code "purely ahead main: exit 2" 2 "$rc"
+  assert_contains "purely ahead main mentions origin/main" "$out" "origin/main"
+  assert_eq "purely ahead main keeps its commits" "$before" "$(git -C "$wts/main" rev-parse HEAD)"
+
+  repo=$(_sync_fixture "sync-diverged"); wts="$TEST_ROOT/sync-diverged-worktrees"
+  echo local > "$wts/main/local.txt"
+  git -C "$wts/main" add local.txt
+  git -C "$wts/main" commit -qm "stray" >/dev/null 2>&1
+  before=$(git -C "$wts/main" rev-parse HEAD)
+  _w_sync "$repo" "$wts" >/dev/null 2>&1; rc=$?
+  assert_exit_code "diverged main: exit 2" 2 "$rc"
+  assert_eq "diverged main untouched" "$before" "$(git -C "$wts/main" rev-parse HEAD)"
+  [[ ! -f "$wts/main/moved.txt" ]] && pass "diverged main not merged" || fail "diverged main was merged"
+
+  # Ignored file that the fast-forward would overwrite must survive.
+  repo=$(_sync_fixture "sync-ignored" unmoved); wts="$TEST_ROOT/sync-ignored-worktrees"
+  echo moved.txt > "$repo/.git/info/exclude"
+  echo precious > "$wts/main/moved.txt"
+  git clone -b main "$TEST_ROOT/sync-ignored-bare.git" "$TEST_ROOT/sync-ignored-pusher" -q >/dev/null 2>&1
+  echo moved > "$TEST_ROOT/sync-ignored-pusher/moved.txt"
+  git -C "$TEST_ROOT/sync-ignored-pusher" add moved.txt
+  git -C "$TEST_ROOT/sync-ignored-pusher" commit -qm "remote moved" >/dev/null 2>&1
+  git -C "$TEST_ROOT/sync-ignored-pusher" push -q origin main >/dev/null 2>&1
+  assert_eq "ignored fixture: remote moved" \
+    "$(git -C "$TEST_ROOT/sync-ignored-pusher" rev-parse HEAD)" \
+    "$(git -C "$TEST_ROOT/sync-ignored-bare.git" rev-parse refs/heads/main)"
+  _w_sync "$repo" "$wts" >/dev/null 2>&1; rc=$?
+  assert_exit_code "ignored file in the way: exit 2" 2 "$rc"
+  assert_eq "ignored file preserved" "precious" "$(cat "$wts/main/moved.txt")"
+
+  repo=$(_sync_fixture "sync-branch"); wts="$TEST_ROOT/sync-branch-worktrees"
+  git -C "$wts/main" checkout -b other -q >/dev/null 2>&1
+  _w_sync "$repo" "$wts" >/dev/null 2>&1; rc=$?
+  assert_exit_code "main worktree on other branch: exit 2" 2 "$rc"
+  [[ ! -f "$wts/main/moved.txt" ]] && pass "other-branch worktree untouched" || fail "other-branch worktree was modified"
+
+  repo=$(setup_repo "sync-none")
+  git -C "$repo" checkout --detach -q >/dev/null 2>&1
+  out=$(_w_sync "$repo" "$TEST_ROOT/sync-none-worktrees" 2>&1); rc=$?
+  assert_exit_code "no main worktree: exit 0" 0 "$rc"
+  assert_contains "no main worktree: fetch only" "$out" "fetched only"
+
+  repo=$(_sync_fixture "sync-nobranch" unmoved); wts="$TEST_ROOT/sync-nobranch-worktrees"
+  git -C "$TEST_ROOT/sync-nobranch-bare.git" branch -m main trunk >/dev/null 2>&1
+  git -C "$TEST_ROOT/sync-nobranch-bare.git" symbolic-ref HEAD refs/heads/trunk >/dev/null 2>&1
+  out=$(_w_sync "$repo" "$wts" 2>&1); rc=$?
+  assert_exit_code "missing origin/<default>: exit 2" 2 "$rc"
+  assert_contains "missing origin/<default> message" "$out" "does not exist after fetch"
+
+  repo=$(_sync_fixture "sync-offline"); wts="$TEST_ROOT/sync-offline-worktrees"
+  git -C "$repo" remote set-url origin "$TEST_ROOT/nowhere.git"
+  _w_sync "$repo" "$wts" >/dev/null 2>&1; rc=$?
+  assert_exit_code "fetch failure: exit 1" 1 "$rc"
+
+  repo=$(setup_repo "sync-disp")
+  git -C "$repo" checkout --detach -q >/dev/null 2>&1
+  out=$(cd "$repo" && worktree sync 2>&1); rc=$?
+  assert_exit_code "dispatcher: sync from main repo exit 0" 0 "$rc"
+  assert_contains "dispatcher reaches _w_sync" "$out" "fetched only"
+  out=$(cd "$repo" && worktree sync -h 2>&1); rc=$?
+  assert_exit_code "dispatcher: sync -h exit 0" 0 "$rc"
+  assert_contains "dispatcher: sync -h usage" "$out" "Usage: w sync"
+  out=$(cd "$TEST_ROOT" && worktree sync -h 2>&1); rc=$?
+  assert_exit_code "dispatcher: sync -h outside a repo exit 0" 0 "$rc"
+  assert_contains "dispatcher: sync -h outside a repo usage" "$out" "Usage: w sync"
+  out=$(cd "$TEST_ROOT" && worktree sync 2>&1); rc=$?
+  assert_exit_code "dispatcher: outside repo exit 1" 1 "$rc"
+  assert_contains "dispatcher: outside repo message" "$out" "Not in a git repository"
+  (cd "$repo" && worktree sync bogus >/dev/null 2>&1); rc=$?
+  assert_exit_code "extra arg rejected via dispatcher" 1 "$rc"
+}
+
 test_repo_info
 test_base_branch
 test_add_new_branch
@@ -2039,6 +2245,7 @@ test_branch_arg_from_git
 test_tmux_exact_match
 test_tmux_names
 test_gh_override
+test_sync
 
 # ── Summary ────────────────────────────────────────────────────────
 

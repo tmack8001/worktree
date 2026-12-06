@@ -114,6 +114,13 @@ worktree add <branch>           create worktree & cd into it
 worktree <branch>               cd into worktree if it exists, otherwise create it
 worktree rm [<branch>]          remove worktree & delete branch
 worktree ls [--all]             list worktrees (--all for all repos)
+worktree sync                   fetch + fast-forward the default-branch worktree
+                                (never stashes or resets; exits 2 if the tree is dirty and behind,
+                                ahead/diverged, or on another branch; only worktrees under
+                                `<repo>-worktrees/` are updated; a default branch checked out
+                                elsewhere, e.g. the main checkout, is fetched only: exit 0, the
+                                command to update it is printed. `sync` is a reserved name:
+                                use `w add sync` for a branch of that name)
 worktree cd <branch>            cd into existing worktree
 worktree dev [<branch>]         launch tmux dev session
 worktree help                   show help
