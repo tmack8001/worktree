@@ -1097,7 +1097,7 @@ EOF
   # (`..`) is never a path to remove.
   git check-ref-format "refs/heads/$branch" 2>/dev/null && rmdir "$dest" 2>/dev/null || :
   if [[ -e "$dest" || -L "$dest" ]]; then
-    echo "$dest already exists but does not have branch '$branch' checked out (git lists no branch for a detached HEAD): not creating a worktree there"
+    echo "$dest already exists but does not have branch '$branch' checked out (it may be a detached HEAD, another branch's worktree or not a worktree at all): not creating a worktree there"
     return 1
   fi
 
@@ -1246,7 +1246,7 @@ EOF
          return 1 ;;
       3) echo "Branch '$branch' is checked out in $dest, outside $wtdir; worktree only handles worktrees under $wtdir"
          return 1 ;;
-      4) echo "git lists branch '$branch' as checked out in $dest, which is not a usable worktree of this repository (see: git worktree list; git worktree prune)" >&2
+      4) echo "git lists branch '$branch' as checked out in $dest, which is not a usable worktree of this repository (see: git worktree list; git worktree prune)"
          return 1 ;;
       *) echo "No worktree has branch '$branch' checked out (see: worktree ls)"
          return 1 ;;
@@ -1300,7 +1300,7 @@ EOF
          return 1 ;;
       3) echo "Branch '$branch' is checked out in $dest, outside $wtdir; worktree only handles worktrees under $wtdir"
          return 1 ;;
-      4) echo "git lists branch '$branch' as checked out in $dest, which is not a usable worktree of this repository (see: git worktree list; git worktree prune)" >&2
+      4) echo "git lists branch '$branch' as checked out in $dest, which is not a usable worktree of this repository (see: git worktree list; git worktree prune)"
          return 1 ;;
       *) echo "No worktree has branch '$branch' checked out (see: worktree ls)"
          return 1 ;;

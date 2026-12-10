@@ -626,11 +626,15 @@ test_switch_from_git() {
     assert_exit_code "rm of a pruned-away worktree fails" "1" "$rc"
     assert_contains "rm names the unusable worktree" "$output" \
       "git lists branch 'gone' as checked out in $wts/gone-dir, which is not a usable worktree"
+    output=$(w rm gone 2>/dev/null)
+    assert_contains "rm prints the unusable-worktree refusal to stdout" "$output" "which is not a usable worktree"
     printf '[profile.default]\nbranches = "*"\n' > "$repo/.worktree.toml"
     output=$(w dev gone 2>&1); rc=$?
     assert_exit_code "dev of a pruned-away worktree fails" "1" "$rc"
     assert_contains "dev names the unusable worktree" "$output" \
       "git lists branch 'gone' as checked out in $wts/gone-dir, which is not a usable worktree"
+    output=$(w dev gone 2>/dev/null)
+    assert_contains "dev prints the unusable-worktree refusal to stdout" "$output" "which is not a usable worktree"
   )
 
   git -C "$repo" worktree add -q -b feature/goflat "$wts/go-flat"
