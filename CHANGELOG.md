@@ -8,6 +8,11 @@ its tag.
 
 ### Changed
 
+- `w rm` and `w dev` print the "not a usable worktree" refusal (git lists the branch in a worktree that is missing
+  or unusable) on stdout, like their other refusals; it went to stderr, so a script that reads only one of the two
+  streams sees the change (`w cd` and `w <branch>` keep it on stderr, where their stdout carries the path). The
+  "already exists but does not have branch ... checked out" refusal of `w add` no longer blames only a detached
+  HEAD: it may also be another branch's worktree or not a worktree at all (`w.sh`, `w.zsh`).
 - GitHub Actions moved to their latest releases, pinned by full commit SHA: `actions/checkout` v7.0.1,
   `actions/upload-artifact` v7.0.2, `actions/download-artifact` v8.0.2, `actions/attest-build-provenance` v4.2.2
   (each SHA checked against the upstream tag on 2026-12-05; every input the workflows use still exists in the action).

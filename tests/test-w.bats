@@ -452,10 +452,13 @@ TOML
   run worktree rm gone
   [ "$status" -eq 1 ]
   [[ "$output" == *"git lists branch 'gone' as checked out in $WTS/gone-dir, which is not a usable worktree"* ]]
+  # the refusal is on stdout, like the other refusals of rm and dev (`run` merges the streams, so check it alone)
+  [[ "$(worktree rm gone 2>/dev/null)" == *"which is not a usable worktree"* ]]
   printf '[profile.default]\nbranches = "*"\n' > "$REPO/.worktree.toml"
   run worktree dev gone
   [ "$status" -eq 1 ]
   [[ "$output" == *"git lists branch 'gone' as checked out in $WTS/gone-dir, which is not a usable worktree"* ]]
+  [[ "$(worktree dev gone 2>/dev/null)" == *"which is not a usable worktree"* ]]
 }
 
 @test "w <branch>: switches to the worktree git has the branch in instead of creating another" {
