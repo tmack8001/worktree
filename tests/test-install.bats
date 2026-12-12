@@ -221,8 +221,9 @@ piped_install() {
   [[ "$output" == *"rc file : $HOME/.profile"* ]]
 }
 
-@test "install: unset SHELL falls back to the sh variant" {
-  run env -u SHELL HOME="$HOME" PATH="$PATH" sh -c "cd '$TEST_DIR/cwd' && $SCRIPT_SH -s -- --prefix '$PREFIX' --dry-run < '$REPO_ROOT/install.sh'"
+@test "install: empty SHELL falls back to the sh variant" {
+  # empty, not unset: bash fills an unset SHELL with the login shell
+  run env SHELL= HOME="$HOME" PATH="$PATH" sh -c "cd '$TEST_DIR/cwd' && $SCRIPT_SH -s -- --prefix '$PREFIX' --dry-run < '$REPO_ROOT/install.sh'"
   [ "$status" -eq 0 ]
   [[ "$output" == *"variant : sh"* ]]
 }
