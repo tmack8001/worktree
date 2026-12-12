@@ -32,7 +32,7 @@ jobs:
   test:
     # make test: the bats suites (w.sh, install.sh, build-release.sh) and the zsh suite (w.zsh).
     # Most tests stub tmux; the tmux exact-match tests start real servers on a private socket (TMUX_TMPDIR is
-    # isolated) and skip when tmux is missing, so tmux is installed below to make them run. stdin is /dev/null
+    # isolated); tmux is installed below and required, so they cannot be skipped here. stdin is /dev/null
     # and output a pipe, so a hang is a bug; timeout-minutes bounds it anyway.
     strategy:
       fail-fast: false
@@ -40,6 +40,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      # tmux is installed on every leg below: a missing tmux fails the real-tmux tests instead of skipping them.
+      WORKTREE_TEST_REQUIRE_TMUX: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
