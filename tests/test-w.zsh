@@ -2004,12 +2004,21 @@ FAKE
   : > "$bin/attach.log"
 }
 
+# Skip a real-tmux test when tmux is missing; with WORKTREE_TEST_REQUIRE_TMUX=1
+# (make test-tmux, the CI jobs that install tmux) a missing tmux fails instead.
+_zt_need_tmux() {
+  [[ -n "$REAL_TMUX" ]] && return 0
+  if [[ "${WORKTREE_TEST_REQUIRE_TMUX:-}" == 1 ]]; then
+    fail "tmux not installed (WORKTREE_TEST_REQUIRE_TMUX=1)"
+    return 1
+  fi
+  echo "  (skipped: tmux not installed)"
+  return 1
+}
+
 test_tmux_exact_match() {
   echo "── tmux: sessions matched by exact name ──"
-  if [[ -z "$REAL_TMUX" ]]; then
-    echo "  (skipped: tmux not installed)"
-    return 0
-  fi
+  _zt_need_tmux || return 0
 
   local repo
   repo=$(setup_repo "tx")
@@ -2095,10 +2104,7 @@ test_tmux_names() {
   assert_eq "_w_session_name override made tmux-safe" "my_session_1" \
     "$(_w_session_name /x/repo b 'my.session:1')"
 
-  if [[ -z "$REAL_TMUX" ]]; then
-    echo "  (skipped: tmux not installed)"
-    return 0
-  fi
+  _zt_need_tmux || return 0
 
   local r="$TEST_ROOT/my.re:po" s="my_re_po-fix-v1_2"
   setup_repo "tn" >/dev/null
@@ -2182,10 +2188,7 @@ _zt_shows_only() {
 # targeted by the id tmux prints when it creates them.
 test_tmux_window_names() {
   echo "── tmux: window commands reach their window, whatever its name ──"
-  if [[ -z "$REAL_TMUX" ]]; then
-    echo "  (skipped: tmux not installed)"
-    return 0
-  fi
+  _zt_need_tmux || return 0
   local repo
   repo=$(setup_repo "wn")
   local wts="$TEST_ROOT/wn-worktrees"
@@ -2240,10 +2243,7 @@ TOML
 # look it up the same way and kill that session, not the default name.
 test_rm_session_override() {
   echo "── tmux: w rm kills the profile's session override ──"
-  if [[ -z "$REAL_TMUX" ]]; then
-    echo "  (skipped: tmux not installed)"
-    return 0
-  fi
+  _zt_need_tmux || return 0
   local repo
   repo=$(setup_repo "so")
   local wts="$TEST_ROOT/so-worktrees"

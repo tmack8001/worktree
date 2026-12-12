@@ -22,6 +22,9 @@ its tag.
 
 ### Added
 
+- The `test` CI job sets `WORKTREE_TEST_REQUIRE_TMUX=1`, and the zsh suite now honours it as the bats suite
+  already did: a missing tmux fails instead of printing "skipped: tmux not installed". Without it a missing tmux
+  still skips.
 - `worktree sync` (`w sync`): fetch origin and fast-forward the default-branch worktree under `<repo>-worktrees/`
   with `git merge --ff-only`. It never stashes, resets or merges; it exits 2 and leaves the tree alone when the
   worktree is dirty with a fast-forward pending, ahead of or diverged from origin, or on another branch. A default
